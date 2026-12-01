@@ -54,7 +54,7 @@ Sentence case everywhere; no all-caps labels; numbers use a real minus sign (−
 - Panels: radius 12, 8 px gaps between them and around the window.
 - Buttons: pills (fully rounded), 38–44 px high; primary = accent fill, secondary = 1 px outline,
   "light" = text-colour fill with dark text (the details panel's main action).
-- The album's main action is a 56 px round accent button.
+- The album's main action (Play) is a 56 px round accent button.
 - Track rows: 46 px, radius 8, 2 px apart; selected = raised-2.
 - Album cards: radius 10, cover radius 6, at least 150 px wide, as many columns as fit.
 - Chips: 26 px high, outline (`#4A5872`) for facts, accent tint for good news, warn fill for problems.
@@ -73,6 +73,22 @@ Sentence case everywhere; no all-caps labels; numbers use a real minus sign (−
 - **Spectrogram**: time left to right, 0 Hz to half the sample rate bottom to top, a teal colour
   map (`#06090A` → `#1C4766` → `#46AAAF` → `#8FE6D6` → `#E8FFF8`), and a dashed amber line with
   a label at a suspicious cut-off.
+- **Player bar**: an 84 px panel between the page and the job bar, shown while the queue has
+  tracks. Left: 52 px cover (opens the album), title 14 px / 800 white, "artist · album" 12 px
+  text-2, and an amber line when something went wrong. Middle: shuffle, previous, a 40 px round
+  accent play/pause, next, repeat (accent when on; a "1" in the arrows for one track), then the
+  elapsed time, the seek bar (4 px groove `#2A3236`, accent for what has played, a 12 px white knob
+  on hover) and the length. Right: the output button, volume, the queue button.
+- **Output button**: a lamp and a few words for what reaches the device: accent "Bit-perfect" or
+  "No resampling" in bit-perfect mode, idle "Shared output", amber "Resampled to 48 kHz" (web:
+  idle "Browser"). Its menu explains it in sentences and holds the bit-perfect switch and the list
+  of outputs. In bit-perfect mode the volume slider is off: the DAC or amplifier sets the volume.
+- **Playing track**: in track lists and the queue, the number becomes the accent bars icon (pause
+  icon while paused) and the title turns accent; hovering a number shows a play button.
+- **Queue panel**: 312 px, in the place of the details panel; 50 px rows with number, title,
+  "artist · album" and length; tracks already played in text-3; drag to reorder.
+- **Album actions**: Play is the 56 px round accent button; Convert sits next to it as a 56 px
+  round outline button.
 - Focus rings show for keyboard focus only, never after a mouse click.
 
 ## Screens

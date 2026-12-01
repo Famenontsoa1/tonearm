@@ -14,7 +14,8 @@ checked bit-perfect after encoding; anything that can't be bit-perfect is flagge
 Your files show up as **albums**, the way a music app shows them: cover art, quality badges
 (Hi-Res 24/96, 16/44.1, MP3 320…) and a "Worth a look" shelf that points out albums without cover
 art or ReplayGain, single-file albums that a cue sheet can split, and files a quality check flagged.
-Open an album to work on it: the round button converts it, and every track shows what happened to it.
+Open an album to work on it or play it: the round buttons play and convert it, and every track
+shows what happened to it.
 
 | Where | What you can do |
 |---|---|
@@ -25,6 +26,7 @@ Open an album to work on it: the round button converts it, and every track shows
 | **Extract and split** | Copy the audio out of MP4/MKV/MOV without re-encoding (one or all tracks); split albums by `.cue` sheet, cue sheet embedded in FLAC, or chapters (sample-accurate, verified bit-identical for lossless); save cover art as `cover.jpg`; export the list with tags and technical info to CSV/JSON. |
 | **Rename** | Rename in place or sort into Artist / Album folders from tags, with a live preview and undo. Pattern example: `{albumartist}/{album}[ ({year})]/[{track:02} - ]{title}` |
 | **Loudness** | EBU R128 measurement → ReplayGain 2.0 track and album tags (R128 gain tags for Opus). Only tags are written. |
+| **Playback** | Play albums and tracks, gapless, with a queue, shuffle and repeat. A bit-perfect mode sends every sample to your DAC untouched, and FLAC files played whole are checked against their stored checksum. See [Playback](#playback). |
 
 Jobs run in the bar at the bottom (with a time-left estimate, a log and a Stop button); start another
 job while one runs and it waits its turn. Drop files or folders anywhere in the window to add them;
@@ -48,6 +50,36 @@ Tonearm remembers them for next time (you can turn that off in Settings).
 | Lossy → lossy (e.g. MP3 → AAC) | **Yes**, and quality drops each time. Warned about. |
 | Resampling, reducing bit depth, float → integer, DSD → PCM | **Yes**. Flagged; refused in "Bit-perfect only" mode. |
 | 32-bit integer audio → ALAC | **Yes**: FFmpeg's ALAC encoder stores at most 24 bits. Flagged. (32-bit FLAC is fine.) |
+
+## Playback
+
+Press the round play button on an album (or the one on its cover in the grid), or the play button
+that appears on a track's number. The player bar shows what's playing; the queue (Playback →
+Queue, or the button at the right of the player bar) holds what comes next, and you can drag to
+reorder it. Space plays and pauses.
+
+The button with the lamp in the player bar says what happens to the sound on its way:
+
+- **Bit-perfect** (turn it on in the Playback menu, in that button's menu or in Settings →
+  Playback): Tonearm takes the output for itself, switches it to each file's sample rate and sends
+  the samples untouched. The volume stays at 100 %: use your DAC's or amplifier's. On Windows this
+  is WASAPI exclusive mode, on a Mac Core Audio "hog" mode, on Linux an ALSA `hw:` device.
+  A FLAC file played from start to end this way is checked against the MD5 stored in it ("Every
+  sample sent to the device matched the FLAC's checksum").
+- **No resampling**: bit-perfect mode with a lossy or 32-bit float file and a device that takes
+  no floating-point samples: the rate is kept, but the decoded sound is converted to whole numbers
+  for the device.
+- **Shared output** (the default): plays alongside other apps, through the system's mixer. The
+  volume slider works. It reads **Resampled to 48 kHz** (in amber) when the system converts the
+  file's sample rate for the device.
+
+The audio engine runs in its own process, so a busy job never makes the sound stutter. Before
+Tonearm writes to a file that is playing (tags, ReplayGain, renaming), it lets go of it and picks
+up where it was afterwards. Not yet: DSD (converted to PCM or sent as DoP) and Dolby or DTS
+passthrough; those files say they can't be played yet.
+
+From the command line: `tonearm devices` lists the outputs, `tonearm play ~/Music/Album
+--bit-perfect` plays.
 
 ## Install on a Mac
 
@@ -79,7 +111,8 @@ To get a double-clickable **Tonearm.app**, run `bash scripts/make_macos_app.sh` 
 (it uses PyInstaller; the app still uses your Homebrew FFmpeg).
 
 Windows and Linux work too: install FFmpeg (`winget install Gyan.FFmpeg` on Windows,
-`sudo apt install ffmpeg` on Debian/Ubuntu), then the same `pip install -e ".[desktop]"`.
+`sudo apt install ffmpeg libportaudio2` on Debian/Ubuntu, PortAudio being for playback), then the
+same `pip install -e ".[desktop]"`.
 Without the `[desktop]` extra you get the engine and the command line only, no Qt.
 
 ## A web version is next
@@ -88,6 +121,10 @@ Tonearm's web version will be a local web app: `tonearm web` will start a small 
 computer (or a home server) and open Tonearm in the browser, with the same screens and every
 feature, because it runs the same engine on the same files. Nothing gets uploaded anywhere. The
 plan is in [docs/architecture.md](docs/architecture.md); the browser UI will live in [`web/`](web/).
+
+In the browser, your browser plays the sound: it gets the file as it is, or FLAC made as it plays
+when it can't read the format itself (lossless). Browsers always go through the system's mixer,
+so this is never bit-perfect, and the player bar says so.
 
 ## Online lookup (MusicBrainz)
 
@@ -120,6 +157,8 @@ tonearm loudness ~/Music/Album                 # ReplayGain tags
 tonearm verify ~/Music/Album                   # integrity + FLAC checksums
 tonearm check ~/Downloads/suspicious.flac      # fake lossless?
 tonearm export ~/Music/Album -o album.csv
+tonearm devices                                # sound outputs
+tonearm play ~/Music/Album --bit-perfect       # Ctrl+C stops
 ```
 
 ## Project layout
@@ -135,6 +174,7 @@ src/tonearm/            the engine: no UI code, shared by the desktop app and th
   spectrum.py           spectrograms and fake-lossless detection
   organize.py, filename.py  rename/organise templates, tags from file names
   library.py            files, albums, quality words, problems, remembered check results
+  playback/             the audio engine (its own process), the client that talks to it, the queue
   verify.py, probe.py, tools.py, jobs.py, settings.py, scan.py
   cli.py                command-line interface
   desktop/              PySide6 desktop app
@@ -143,6 +183,7 @@ src/tonearm/            the engine: no UI code, shared by the desktop app and th
     toolpages.py          quality check, extract and split, rename, loudness
     sheets.py             convert, edit details, settings and other sheets
     albums.py, model.py   cover art, the Qt file model
+    player.py             player bar, queue panel, output menu
     theme.py, widgets.py, icons.py, brand.py, sidebar.py, inspector.py, jobbar.py
     fonts/                Bricolage Grotesque and Manrope (SIL Open Font License)
 web/                    the web version's browser UI (planned)
@@ -172,5 +213,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) to help out.
 
 Tonearm is free software under the [GNU General Public License v3.0 or later](LICENSE).
 It uses [Mutagen](https://github.com/quodlibet/mutagen) (GPL-2.0-or-later),
-[PySide6](https://doc.qt.io/qtforpython-6/) (LGPL-3.0), NumPy and Requests, and calls
+[PySide6](https://doc.qt.io/qtforpython-6/) (LGPL-3.0), NumPy, Requests and
+[python-sounddevice](https://github.com/spatialaudio/python-sounddevice) (MIT, with PortAudio), and calls
 [FFmpeg](https://ffmpeg.org) as a separate program. The fonts are under the SIL Open Font License 1.1.
