@@ -2,7 +2,7 @@ import subprocess
 
 import numpy as np
 import pytest
-from conftest import FFMPEG, ff
+from conftest import FFMPEG, ff, write_dsf
 
 from tonearm import loudness as L, tags as T
 from tonearm.spectrum import analyze_authenticity, spectrogram_png
@@ -34,9 +34,42 @@ def test_authenticity_verdicts(suspects):
     assert analyze_authenticity(suspects / "transcoded320.mp3").verdict == "suspect"
 
 
+def test_quality_check_treats_dsd_as_dsd_not_lossy(tmp_path):
+    a = analyze_authenticity(write_dsf(tmp_path / "x.dsf"))
+    assert a.verdict == "dsd" and a.short() == "DSD: check doesn't apply"
+    assert a.messages[0].startswith("DSD64 file.") and not a.messages[0].startswith("Lossy")
+
+
+def test_old_lossy_verdict_for_dsd_is_forgotten(tmp_path):
+    from tonearm.library import ChecksCache, FileItem, load_item
+    dsf = write_dsf(tmp_path / "x.dsf")
+    cache = ChecksCache()
+    old = FileItem(dsf, "audio")
+    old.checks = {"auth": {"verdict": "lossy", "short": "Lossy file, no issues found", "messages": []}}
+    cache.put(old)
+    assert "auth" not in load_item(FileItem(dsf, "audio"), cache).checks
+
+
 def test_spectrogram_png(suspects, tmp_path):
     out = spectrogram_png(suspects / "fake.flac", tmp_path / "s.png", width=400, height=200)
     assert out.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_long_files_are_drawn_from_faded_slices(suspects, tmp_path, monkeypatch, capsys):
+    QtGui = pytest.importorskip("PySide6.QtGui")
+    from tonearm import spectrum as S
+    from tonearm.cli import main
+    monkeypatch.setattr(S, "SPECTROGRAM_SAMPLES", 600_000)          # the 20 s test file has 882,000 samples
+    assert S.spectrogram_slices(20.0, 44100, 100) == (4410, 2) and S.spectrogram_slices(10.0, 44100, 100) is None
+    out = spectrogram_png(suspects / "fake.flac", tmp_path / "s.png", width=100, height=200)
+    img = QtGui.QImage(str(out)).convertToFormat(QtGui.QImage.Format_RGB32)
+    assert (img.width(), img.height()) == (100, 200)                  # no axes: their time labels would be wrong
+    rgb = np.frombuffer(img.constBits(), np.uint8).reshape(200, img.bytesPerLine())[:, :400].reshape(200, 100, 4)
+    level = rgb[:, :, :3].astype(int).sum(axis=2)
+    # above the MP3's 16 kHz cutoff stays dark (blunt cuts between slices drew lines there: mean about 160)
+    assert level[:40].mean() < 30 and level[100:].mean() > 200
+    assert main(["spectrogram", str(suspects / "fake.flac"), "-o", str(tmp_path / "cli.png")]) == 0
+    assert "Long file: drawn from 1,200 short slices" in capsys.readouterr().out
 
 
 def test_integrity_check_catches_corruption(media, copy):

@@ -9,6 +9,7 @@ recordings genuinely have little treble.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,16 +19,46 @@ from .probe import probe
 from .tools import CancelToken, find_tool, run_capture, run_ffmpeg
 
 
+# FFmpeg's showspectrumpic keeps every decoded sample (32-bit float, every channel) in memory until the file ends:
+# a 4-minute 192 kHz stereo file took 450 MB, a 3-minute DSD64 file 560 MB, and an hour of hi-res would take
+# gigabytes. So pictures are drawn from a mono mix, and a file with more samples than this is drawn from evenly
+# spaced slices, one per pixel column; a CD-quality track up to 18 minutes is still drawn whole. Each slice fades
+# in and out: joined bluntly, the cuts drew faint lines across the empty band above a lossy file's cutoff.
+SPECTROGRAM_SAMPLES = 48_000_000          # about 190 MB
+
+
+def spectrogram_slices(duration: float | None, sample_rate: int | None, width: int = 1200) -> tuple[int, int] | None:
+    """(samples per slice, one slice kept in this many) when a file is too long to draw whole, else None."""
+    if not duration or not sample_rate or duration * sample_rate <= SPECTROGRAM_SAMPLES:
+        return None
+    column = duration * sample_rate / width                  # samples per pixel column
+    every = math.ceil(column / (SPECTROGRAM_SAMPLES / width))  # at least 2
+    return max(1, int(column / every)), every
+
+
 def spectrogram_png(path: str | Path, out_png: str | Path, *, audio_index: int = 0, width: int = 1200,
                     height: int = 480, cancel: CancelToken | None = None, legend: bool = True,
-                    color: str = "intensity") -> Path:
-    """Render a full-file spectrogram (FFmpeg showspectrumpic).
+                    color: str = "intensity", info=None) -> Path:
+    """Render a spectrogram of the whole file (FFmpeg showspectrumpic) from a mono mix of its channels.
 
-    With legend=True FFmpeg draws frequency/time axes around it; with legend=False the image is exactly
-    width x height: time left to right, frequency from 0 Hz (bottom) to half the sample rate (top), linear."""
+    With legend=True FFmpeg draws frequency/time axes around it, except for a file drawn from slices (see
+    SPECTROGRAM_SAMPLES), whose time axis would be wrong. Without them the image is exactly width x height: time
+    left to right, frequency from 0 Hz (bottom) to half the decoded sample rate (top), linear. For DSD the decoded
+    rate is an eighth of the DSD rate. `info` is the file's probe() result, if the caller has it."""
     out_png = Path(out_png)
-    graph = (f"[0:a:{audio_index}]showspectrumpic=s={width}x{height}:legend={1 if legend else 0}:mode=combined:"
-             f"scale=log:color={color}:fscale=lin[v]")
+    info = info or probe(path, cancel=cancel)
+    st = info.stream(audio_index)
+    if st is None:
+        raise ValueError("There's no audio in this file to draw.")
+    pre = "aformat=channel_layouts=mono"
+    slices = spectrogram_slices(info.duration, st.sample_rate, width)
+    if slices:
+        n, every = slices                     # slices of exactly n samples, each faded in and out over 10% of it
+        pre += (f",asetnsamples=n={n}:p=0,aselect='not(mod(n,{every}))',asetpts=N/SR/TB,"
+                f"aeval=exprs='val(0)*pow(min(1,sin(PI*mod(n,{n})/{n})/sin(PI*0.1)),2)':c=same")
+        legend = False
+    graph = (f"[0:a:{audio_index}]{pre},showspectrumpic=s={width}x{height}:legend={1 if legend else 0}:"
+             f"mode=combined:scale=log:color={color}:fscale=lin[v]")
     run_ffmpeg(["-i", str(path), "-filter_complex", graph, "-map", "[v]", "-frames:v", "1",
                 "-update", "1", str(out_png)], cancel=cancel)
     return out_png
@@ -55,7 +86,7 @@ def describe_cutoff(hz: float) -> str:
 @dataclass
 class Authenticity:
     path: Path
-    verdict: str = "inconclusive"     # genuine | suspect | upsampled | padded | inconclusive | lossy
+    verdict: str = "inconclusive"     # genuine | suspect | upsampled | padded | inconclusive | lossy | dsd
     messages: list[str] = field(default_factory=list)
     sample_rate: int = 0
     cutoff_hz: float | None = None
@@ -80,6 +111,8 @@ class Authenticity:
             return "Probably from lossy"
         if self.verdict == "lossy":
             return "Lossy file, no issues found"
+        if self.verdict == "dsd":
+            return "DSD: check doesn't apply"
         return "Inconclusive"
 
 
@@ -188,6 +221,13 @@ def analyze_authenticity(path: str | Path, *, audio_index: int = 0, seconds: flo
         return res
     sr = st.sample_rate
     res.sample_rate = sr
+    if st.dsd:
+        # DSD is neither lossy nor PCM: its noise shaping fills the high frequencies, so the cutoff and
+        # padding tests below would say nothing true about it. Say so instead of guessing (and skip the decode).
+        res.verdict = "dsd"
+        res.messages.append(f"{st.quality_label()} file. This check looks for lossy or upsampled sources in PCM "
+                            "audio; it can't judge DSD, whose noise shaping fills the high frequencies.")
+        return res
     dur = info.duration or st.duration or 0
     start = max(0.0, dur / 2 - seconds / 2) if dur > seconds + 2 else 0.0
     raw = _decode(path, audio_index, start, seconds, "f32le", "pcm_f32le", True, cancel)

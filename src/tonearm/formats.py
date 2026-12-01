@@ -23,7 +23,7 @@ LOSSLESS_CODECS = {
     "flac", "alac", "wavpack", "ape", "tta", "tak", "mlp", "truehd", "wmalossless",
     "shorten", "mp4als", "ralf", "s302m",
 }
-DSD_CODECS = {"dsd_lsbf", "dsd_msbf", "dsd_lsbf_planar", "dsd_msbf_planar"}
+DSD_CODECS = {"dsd_lsbf", "dsd_msbf", "dsd_lsbf_planar", "dsd_msbf_planar", "dst"}   # dst: compressed DFF
 
 CODEC_NAMES = {
     "flac": "FLAC", "alac": "ALAC", "mp3": "MP3", "mp2": "MP2", "aac": "AAC", "opus": "Opus",

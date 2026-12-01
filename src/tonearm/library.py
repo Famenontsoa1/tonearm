@@ -11,8 +11,10 @@ import hashlib
 import json
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable, Iterable
 
 from . import formats, tags as tagmod
 from .formats import AUDIO_EXTENSIONS, CUE_EXTENSIONS, VIDEO_EXTENSIONS
@@ -248,7 +250,7 @@ def integrity_to_dict(r) -> dict:
 
 
 AUTH_LEVEL = {"genuine": "ok", "lossy": "idle", "inconclusive": "idle", "suspect": "warn", "upsampled": "warn",
-              "padded": "warn"}
+              "padded": "warn", "dsd": "idle"}
 
 
 def status_from_checks(it: FileItem) -> None:
@@ -266,16 +268,23 @@ def status_from_checks(it: FileItem) -> None:
 # --------------------------------------------------------------------------- loading
 
 
+# Reading tags with mutagen is pure Python work, so several threads doing it at once only take turns on the GIL:
+# with 4 loader threads a big library loaded several times slower than with one, and the desktop window froze.
+# Loaders take turns on the parse; waiting for ffprobe (videos, MKA, DTS...) still overlaps.
+_PARSE_TURN = threading.Lock()
+
+
 def load_item(item: FileItem, cache: ChecksCache | None = None) -> FileItem:
-    """Read tags + technical summary (runs in a worker thread)."""
+    """Read tags + technical summary (runs in a worker thread; safe to call from several at once)."""
     p = item.path
     try:
-        item.size = p.stat().st_size
+        st = p.stat()
+        item.size, stamp = st.st_size, f"{st.st_size}:{st.st_mtime_ns}"
     except OSError:
-        item.size = 0
+        item.size, stamp = 0, ""
     try:
         if item.kind == "cue":
-            from ..cue import load_cue, resolve_audio_file
+            from .cue import load_cue, resolve_audio_file
             sheet = load_cue(p)
             item.format = "CUE sheet"
             item.tracks = len(sheet.tracks)
@@ -288,12 +297,19 @@ def load_item(item: FileItem, cache: ChecksCache | None = None) -> FileItem:
             files = list(dict.fromkeys(sheet.files))
             item.cue_audio = resolve_audio_file(sheet, files[0]) if files else None
         else:
-            ts, qi = tagmod.read_file(p)
+            with _PARSE_TURN:
+                ts, qi, item.taggable = tagmod.read_file_info(p, ffprobe=False)
+            info = None
+            if ts is None or qi is None or item.kind == "video" or not qi.codec:
+                from .probe import probe
+                info = probe(p)                   # one ffprobe run gives both the streams and, if needed, the tags
+                if ts is None:
+                    ts = tagmod.tags_from_probe(info)
+            # Keep what the app shows about embedded pictures, not their bytes: a cover in every track of a big
+            # library would otherwise take gigabytes. The bytes are read again when a cover is drawn or exported.
+            ts.pictures = [tagmod.PictureRef(pic, p, i, stamp) for i, pic in enumerate(ts.pictures)]
             item.tags = ts
-            item.taggable = tagmod.supports_tags(p)
-            if qi is None or item.kind == "video" or not qi.codec:
-                from ..probe import probe
-                info = probe(p)
+            if info is not None:
                 st = info.primary
                 item.duration = info.duration
                 item.has_video = info.has_video
@@ -316,12 +332,53 @@ def load_item(item: FileItem, cache: ChecksCache | None = None) -> FileItem:
                 item.quality = qi.quality_label()
         if cache is not None and item.kind != "cue":
             item.checks = cache.get(p)
+            codec = item.qi.codec if item.qi else None
+            if (codec == "dsd" or formats.is_dsd(codec)) and item.checks.get("auth", {}).get("verdict") == "lossy":
+                item.checks.pop("auth")           # remembered from versions that called DSD lossy: check again
             if item.checks and item.level != "error":
                 status_from_checks(item)
     except Exception as e:  # unreadable file: keep it in the list with a clear status
         item.level, item.status = "error", f"Can't read: {e}"
     item.loaded = True
     return item
+
+
+# Audio formats mutagen can't open, so reading them means waiting for ffprobe (videos always do).
+_FFPROBE_AUDIO = {".mka", ".dts", ".thd", ".caf", ".rf64", ".w64", ".amr"}
+
+
+def needs_ffprobe(item: FileItem) -> bool:
+    return item.kind == "video" or item.path.suffix.lower() in _FFPROBE_AUDIO
+
+
+class Loader:
+    """Reads files in the background (load_item) for the desktop app and the web version.
+
+    Tags are read on one thread: that work is Python, so more threads only take turns on the GIL, and with four a
+    10,000-track library loaded about 4x slower and froze the desktop window. Files that need ffprobe get a few
+    threads of their own, because they mostly wait for it. For a file without an embedded cover, the loader also
+    looks for a folder image, once per folder. `done(item)` is called on the loading thread."""
+
+    def __init__(self, done: Callable[[FileItem], None], cache: ChecksCache | None = None, *,
+                 probe_threads: int = 3):
+        self.cache = cache
+        self._done = done
+        self._tags = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tonearm-load")
+        self._probe = ThreadPoolExecutor(max_workers=max(1, probe_threads), thread_name_prefix="tonearm-probe")
+
+    def submit(self, items: Iterable[FileItem]) -> None:
+        for it in items:
+            (self._probe if needs_ffprobe(it) else self._tags).submit(self._run, it)
+
+    def _run(self, it: FileItem) -> None:
+        load_item(it, self.cache)
+        if it.kind != "cue" and not (it.tags and it.tags.front_cover()):
+            _folder_image(it.path.parent)         # look for cover.jpg here, not on the UI thread while albums are built
+        self._done(it)
+
+    def shutdown(self) -> None:
+        for pool in (self._tags, self._probe):
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 
@@ -508,12 +565,33 @@ class Album:
         return " ".join(bits).lower()
 
 
-_FOLDER_IMG: dict[Path, Path | None] = {}
+# Cover images found per folder (cover.jpg, folder.png...). Kept from one album-list rebuild to the next: looking
+# again each time listed every album folder on every rebuild, which took seconds on network shares. After Tonearm
+# writes or moves files, or a folder is added again, forget_folder_images() makes it look again.
+_FOLDER_IMG: dict[str, Path | None] = {}
+
+
+def forget_folder_images(folders: Iterable[str | Path] | None = None) -> None:
+    """Look for folder images again: in these folders and the folders above them, or everywhere."""
+    if folders is None:
+        _FOLDER_IMG.clear()
+        return
+    gone: set[str] = set()
+    for f in folders:
+        d = str(f)
+        while d not in gone:
+            gone.add(d)
+            d, up = os.path.dirname(d), d
+            if d == up:
+                break
+    for d in gone:
+        _FOLDER_IMG.pop(d, None)
 
 
 def _folder_image(folder: Path) -> Path | None:
-    if folder in _FOLDER_IMG:
-        return _FOLDER_IMG[folder]
+    key = str(folder)
+    if key in _FOLDER_IMG:
+        return _FOLDER_IMG[key]
     found = None
     try:
         names = {e.name.lower(): e for e in os.scandir(folder) if e.is_file()}
@@ -524,7 +602,7 @@ def _folder_image(folder: Path) -> Path | None:
             e = names.get(stem + ext)
             if e is not None and found is None:
                 found = Path(e.path)
-    _FOLDER_IMG[folder] = found
+    _FOLDER_IMG[key] = found
     return found
 
 
@@ -541,31 +619,37 @@ def _common(values: list[str]) -> str:
 
 
 def group_albums(items: list[FileItem]) -> list[Album]:
-    _FOLDER_IMG.clear()
     groups: dict[tuple, Album] = {}
+    where: dict[tuple, set[Path]] = {}            # the folders each album's files are in
+    parents: dict[str, tuple[Path, str]] = {}     # one Path per folder: Path.parent for every file was slow
     cues = []
     for it in items:
         if it.kind == "cue":
             cues.append(it)
             continue
+        d = os.path.dirname(str(it.path))
+        if d not in parents:
+            parent = it.path.parent
+            parents[d] = (parent, str(parent))
+        folder, folder_s = parents[d]
         album = it.tag("album")
         aa = it.tag("albumartist")
-        folder = it.path.parent
         if album:
-            key = ("a", it.kind, _norm(album), _norm(aa)) if aa else ("f", it.kind, _norm(album), str(folder))
+            key = ("a", it.kind, _norm(album), _norm(aa)) if aa else ("f", it.kind, _norm(album), folder_s)
         else:
-            key = ("d", it.kind, str(folder))
+            key = ("d", it.kind, folder_s)
         g = groups.get(key)
         if g is None:
             g = groups[key] = Album(key, album, aa, it.kind, folder=folder)
+            where[key] = set()
         g.items.append(it)
+        where[key].add(folder)
 
-    for g in groups.values():
+    for key, g in groups.items():
         g.items.sort(key=lambda i: ((i.tags.disc_int() or 0) if i.tags else 0,
                                     (i.tags.track_int() or 0) if i.tags else 0, i.path.name.lower()))
-        folders = {i.path.parent for i in g.items}
-        g.folder = os.path.commonpath([str(f) for f in folders]) if len(folders) > 1 else next(iter(folders))
-        g.folder = Path(g.folder)
+        folders = where[key]
+        g.folder = Path(os.path.commonpath([str(f) for f in folders])) if len(folders) > 1 else next(iter(folders))
         if not g.artist:
             g.artist = _common([i.tag("albumartist") for i in g.items]) or _common([i.tag("artist") for i in g.items])
             if not g.artist:

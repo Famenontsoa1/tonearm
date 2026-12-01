@@ -4,10 +4,11 @@ The albums themselves are built by tonearm.library."""
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
+from PySide6.QtCore import QBuffer, QIODevice, QObject, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPixmap
 
 from ..library import PALETTES, Album, Suggestion, _seed, group_albums, placeholder_colors, suggestions
 
@@ -71,16 +72,21 @@ def band_color(img: QImage | None, key) -> QColor:
 
 
 class CoverCache(QObject):
-    """Decodes cover art off the UI thread; emits `ready` with the album key."""
+    """Decodes cover art off the UI thread; emits `ready` with the album key.
+
+    Keeps the most recently used covers only (MAX_IMAGES decoded images, MAX_PIXMAPS drawn tiles), so scrolling
+    through a big library doesn't keep every cover in memory; a cover that was let go is decoded again."""
 
     ready = Signal(object)
     SIZE = 360
+    MAX_IMAGES = 150         # 360 px images, about 0.5 MB each
+    MAX_PIXMAPS = 300        # grid tiles at 2x, about 0.35 MB each
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._images: dict[tuple, QImage | None] = {}
+        self._images: OrderedDict[tuple, QImage | None] = OrderedDict()
         self._pending: set[tuple] = set()
-        self._pix: dict[tuple, QPixmap] = {}
+        self._pix: OrderedDict[tuple, QPixmap] = OrderedDict()
         self._pool = ThreadPoolExecutor(max_workers=2)
         self.ready.connect(self._store)
 
@@ -90,7 +96,8 @@ class CoverCache(QObject):
         src = None
         pic = album.front_cover()
         if pic is not None:
-            src = ("data", pic.data, pic.sha1)
+            # The picture itself is read in the decoder thread (library items keep no image bytes).
+            src = ("pic", pic, getattr(pic, "key", None) or pic.sha1)
         else:
             f = album.folder_image()
             if f is not None:
@@ -113,6 +120,7 @@ class CoverCache(QObject):
             return None
         cid = src[2]
         if cid in self._images:
+            self._images.move_to_end(cid)
             return self._images[cid]
         if cid not in self._pending:
             self._pending.add(cid)
@@ -120,22 +128,32 @@ class CoverCache(QObject):
         return None
 
     def _decode(self, src):
+        # QImageReader decodes straight to the size kept here (JPEG decodes at 1/2, 1/4... size): about 3x faster
+        # than decoding full size and scaling, and other threads keep running meanwhile. QImage.loadFromData held
+        # the GIL for the whole decode, so the window stuttered while a screenful of covers came in.
         kind, payload, cid = src
-        img = QImage()
-        if kind == "data":
-            img.loadFromData(payload)
+        buf = None
+        if kind == "file":
+            reader = QImageReader(payload)
         else:
-            img.load(payload)
+            buf = QBuffer()
+            buf.setData(payload.data if kind == "pic" else payload)
+            buf.open(QIODevice.ReadOnly)
+            reader = QImageReader(buf)
+        size = reader.size()
+        if size.isValid() and (size.width() > self.SIZE or size.height() > self.SIZE):
+            reader.setScaledSize(size.scaled(self.SIZE, self.SIZE, Qt.KeepAspectRatioByExpanding))
+        img = reader.read()
         if not img.isNull():
             img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
-            if img.width() > self.SIZE or img.height() > self.SIZE:
-                img = img.scaled(self.SIZE, self.SIZE, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
         self.ready.emit((cid, img if not img.isNull() else None))
 
     def _store(self, payload):
         cid, img = payload
         self._pending.discard(cid)
         self._images[cid] = img
+        while len(self._images) > self.MAX_IMAGES:
+            self._images.popitem(last=False)
 
     def pixmap(self, album: Album, size: int, dpr: float = 2.0) -> QPixmap:
         """Cover (or generated artwork) at size×size logical pixels."""
@@ -144,6 +162,7 @@ class CoverCache(QObject):
         key = (cid if img is not None else ("gen", album.key), size, dpr)
         pm = self._pix.get(key)
         if pm is not None:
+            self._pix.move_to_end(key)
             return pm
         px = int(size * dpr)
         pm = QPixmap(px, px)
@@ -161,6 +180,8 @@ class CoverCache(QObject):
         pm.setDevicePixelRatio(dpr)
         if img is not None or cid is None:
             self._pix[key] = pm
+            while len(self._pix) > self.MAX_PIXMAPS:
+                self._pix.popitem(last=False)
         return pm
 
     def band(self, album: Album) -> QColor:

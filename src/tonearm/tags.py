@@ -145,6 +145,47 @@ class Picture:
         return cls(data=data, mime=sniff_mime(data), type=type)
 
 
+class PictureRef:
+    """An embedded picture that stays in its file.
+
+    The library keeps these instead of the image bytes: with a cover in every track, thousands of copies would
+    otherwise sit in memory. Everything but `data` is known up front; `data` (and `sha1`, which needs it) reads
+    the picture from the file again each time it's asked for."""
+
+    __slots__ = ("path", "index", "mime", "type", "description", "size", "length", "key", "_sha1")
+
+    def __init__(self, pic: Picture, path: str | Path, index: int, stamp: str = ""):
+        self.path, self.index = Path(path), index
+        self.mime, self.type, self.description = pic.mime, pic.type, pic.description
+        self.size = pic.size
+        self.length = len(pic.data)
+        self.key = f"{self.path}|{stamp}|{index}|{self.length}"    # changes whenever the file does
+        self._sha1: str | None = None
+
+    @property
+    def data(self) -> bytes:
+        try:
+            pics = read_tags(self.path).pictures
+        except Exception:
+            return b""
+        if self.index < len(pics) and len(pics[self.index].data) == self.length:
+            return pics[self.index].data
+        same = [q for q in pics if q.type == self.type and len(q.data) == self.length]
+        return same[0].data if same else b""
+
+    @property
+    def sha1(self) -> str:
+        if self._sha1 is None:
+            self._sha1 = hashlib.sha1(self.data).hexdigest()
+        return self._sha1
+
+    ext = Picture.ext
+    type_name = Picture.type_name
+
+    def load(self) -> Picture:
+        return Picture(self.data, self.mime, self.type, self.description)
+
+
 # --------------------------------------------------------------------------- tag set
 
 
@@ -1009,11 +1050,16 @@ _FFPROBE_KEYS = {
 
 def _read_tags_ffprobe(path: str | Path) -> TagSet:
     from .probe import probe
-    ts = TagSet()
     try:
         info = probe(path)
     except Exception:
-        return ts
+        return TagSet()
+    return tags_from_probe(info)
+
+
+def tags_from_probe(info) -> TagSet:
+    """The tags in an ffprobe result (probe.MediaInfo), for formats mutagen can't read (MKV, MKA, DTS...)."""
+    ts = TagSet()
     tags = dict(info.tags)
     if info.primary:
         for k, v in info.primary.tags.items():
@@ -1074,9 +1120,17 @@ _CODEC_BY_TYPE = {
 
 def read_file(path: str | Path) -> tuple[TagSet, QuickInfo | None]:
     """Tags plus quick technical info from a single mutagen parse (no ffprobe)."""
+    tags, qi, _ = read_file_info(path)
+    return tags, qi
+
+
+def read_file_info(path: str | Path, *, ffprobe: bool = True) -> tuple[TagSet | None, QuickInfo | None, bool]:
+    """Like read_file, plus whether Tonearm can write tags to the file (same parse, so no second read).
+
+    With ffprobe=False, a file mutagen can't read gives (None, None, False) instead of tags read with ffprobe."""
     f, h = _open(path)
     if f is None:
-        return _read_tags_ffprobe(path), None
+        return (_read_tags_ffprobe(path) if ffprobe else None), None, False
     info = getattr(f, "info", None)
     qi = QuickInfo()
     name = type(f).__name__
@@ -1096,4 +1150,4 @@ def read_file(path: str | Path) -> tuple[TagSet, QuickInfo | None]:
         bps = getattr(info, "bits_per_sample", None)
         qi.bits = int(bps) if bps else None
     tags = h.read(f) if h else TagSet()
-    return tags, qi
+    return tags, qi, h is not None

@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QComboBox, QFile
                                QSizePolicy, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .. import filename as fnparse, formats, musicbrainz as MB, tags as tagmod
+from ..library import forget_folder_images
 from ..tools import find_tool, set_tool_path, tool_version
 from . import theme
 from .model import FileItem, codec_name, short_quality
@@ -834,7 +835,7 @@ class DetailsSheet(Overlay):
             w, h = p.size
             same = f", same on all {len(self.items)} tracks" if len(self.items) > 1 else ""
             self.cover_info.setText(f"{w} × {h} {p.mime.split('/')[-1].upper()}, "
-                                    f"{formats.format_size(len(p.data))}{same}")
+                                    f"{formats.format_size(getattr(p, 'length', 0) or len(p.data))}{same}")
             self.b_remove.setEnabled(True)
             self.b_save.setEnabled(True)
 
@@ -864,6 +865,7 @@ class DetailsSheet(Overlay):
         fn, _ = QFileDialog.getSaveFileName(self.main, "Save cover image", start, f"Image (*{p.ext})")
         if fn:
             Path(fn).write_bytes(p.data)
+            forget_folder_images([Path(fn).parent])
             self.main.log(f"Saved cover image to {fn}")
 
     # -- numbering and file names

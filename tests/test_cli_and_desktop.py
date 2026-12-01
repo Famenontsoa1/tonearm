@@ -1,5 +1,6 @@
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -61,6 +62,109 @@ def window(qapp):
     w.pump, w.wait_loaded, w.wait_idle = pump, wait_loaded, wait_idle
     yield w
     w.close()
+
+
+def test_cli_check_carries_on_past_damaged_files(media, copy, tmp_path, capsys):
+    from conftest import write_dsf
+    broken = tmp_path / "in" / "01 broken.flac"
+    broken.parent.mkdir()
+    broken.write_bytes(os.urandom(5000))
+    copy(media["flac16"], "02 good.flac", folder="in")
+    write_dsf(tmp_path / "in" / "03 dsd.dsf")
+    assert main(["check", str(tmp_path / "in")]) == 1
+    out = capsys.readouterr().out
+    assert "ERR  01 broken.flac: Can't" in out
+    assert "02 good.flac:" in out and "DSD  03 dsd.dsf: DSD64 file." in out
+    assert "1 file couldn't be checked." in out
+
+
+def test_cover_cache_reads_embedded_covers_from_the_file(qapp, media, copy):
+    from tonearm import tags as T
+    from tonearm.desktop.albums import CoverCache
+    from tonearm.library import FileItem, group_albums, load_item
+    f = copy(media["flac16"])
+    T.update_tags(f, {"album": "A", "albumartist": "B"}, pictures=[T.Picture.from_file(media["cover"])])
+    album = group_albums([load_item(FileItem(f, "audio"))])[0]
+    cc = CoverCache()
+    end = time.time() + 5
+    while cc.image(album) is None and time.time() < end:
+        qapp.processEvents()
+        time.sleep(0.02)
+    img = cc.image(album)
+    cc.shutdown()
+    assert img is not None and (img.width(), img.height()) == (80, 60)
+
+
+def test_cover_cache_keeps_big_covers_at_display_size(qapp, media, copy, tmp_path):
+    from PySide6.QtGui import QColor, QImage
+    from tonearm import tags as T
+    from tonearm.desktop.albums import CoverCache
+    from tonearm.library import FileItem, group_albums, load_item
+    big = QImage(1200, 800, QImage.Format_RGB32)
+    big.fill(QColor("teal"))
+    assert big.save(str(tmp_path / "big.jpg"), "JPEG")
+    f = copy(media["flac16"], folder="A")
+    T.update_tags(f, {"album": "A", "albumartist": "B"}, pictures=[T.Picture.from_file(tmp_path / "big.jpg")])
+    g = copy(media["flac16"], folder="B")
+    T.update_tags(g, {"album": "B", "albumartist": "B"})
+    big.save(str(tmp_path / "B" / "cover.png"), "PNG")
+    albums = group_albums([load_item(FileItem(f, "audio")), load_item(FileItem(g, "audio"))])
+    cc = CoverCache()
+    end = time.time() + 5
+    while any(cc.image(a) is None for a in albums) and time.time() < end:
+        qapp.processEvents()
+        time.sleep(0.02)
+    sizes = [(cc.image(a).width(), cc.image(a).height()) for a in albums]
+    cc.shutdown()
+    assert sizes == [(540, 360), (540, 360)]            # fills a 360 px square, aspect ratio kept
+
+
+def test_cover_and_spectrogram_caches_stay_bounded(qapp, monkeypatch):
+    from PySide6.QtGui import QImage
+    from tonearm.desktop.albums import CoverCache
+    from tonearm.desktop.toolpages import Spectrograms
+    monkeypatch.setattr(CoverCache, "MAX_IMAGES", 5)
+    cc = CoverCache()
+    for i in range(20):
+        cc._store(((i,), QImage(4, 4, QImage.Format_ARGB32)))
+    assert list(cc._images) == [(i,) for i in range(15, 20)]
+    cc.shutdown()
+    sp = Spectrograms()
+    runs = []
+    monkeypatch.setattr("tonearm.spectrum.spectrogram_png", lambda *a, **k: runs.append(a))
+    sp._pending.add("old")
+    sp._render(Path("old.flac"), "old")          # nobody has asked for it lately: no FFmpeg run
+    assert runs == [] and "old" not in sp._pending
+    sp.shutdown()
+
+
+def test_gui_shows_loaded_files_in_batches(window, media, copy, tmp_path):
+    w = window
+    batches = []
+    w.model.items_loaded.connect(lambda items: batches.append(len(items)))
+    for n in range(12):
+        copy(media["flac16"], name=f"{n:02d}.flac", folder="lib")
+    w.add_paths([str(tmp_path / "lib")])
+    w.wait_loaded(12)
+    assert sum(batches) == 12 and len(batches) <= 3            # not one hand-over per file
+    assert all(i.format == "FLAC" for i in w.model.items) and len(w.albums) == 1
+    w.model.reload(w.model.items[:2])
+    w.wait_loaded(12)
+    assert batches[-1] == 2
+
+
+def test_gui_looks_for_a_new_cover_when_a_folder_is_added_again(window, media, copy, tmp_path):
+    from tonearm import tags as T
+    w = window
+    f = copy(media["flac16"], folder="Album")
+    T.update_tags(f, {"album": "A", "albumartist": "B"})
+    w.add_paths([str(tmp_path / "Album")])
+    w.wait_loaded(1)
+    assert not w.albums[0].has_cover
+    (tmp_path / "Album" / "cover.jpg").write_bytes(media["cover"].read_bytes())
+    w.add_paths([str(tmp_path / "Album")])
+    w.pump(0.8)
+    assert len(w.model.items) == 1 and w.albums[0].has_cover
 
 
 def test_gui_converts_files(window, media, copy, tmp_path):

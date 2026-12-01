@@ -12,6 +12,7 @@ Examples
     tonearm rename ~/Music/Album --dest ~/Library --dry-run
     tonearm loudness ~/Music/Album
     tonearm check ~/Downloads/suspicious.flac
+    tonearm web
 """
 
 from __future__ import annotations
@@ -130,23 +131,47 @@ def cmd_verify(args, s: Settings) -> int:
 
 
 def cmd_check(args, s: Settings) -> int:
+    """Exit code: 1 if some files couldn't be checked, else 2 if some are worth a look, else 0."""
     from .spectrum import analyze_authenticity
-    flagged = 0
+    flagged = failed = 0
     for f in _files(args):
-        r = analyze_authenticity(f)
-        mark = {"genuine": "OK  ", "lossy": "lossy", "inconclusive": "??  "}.get(r.verdict, "WARN")
+        try:
+            r = analyze_authenticity(f)
+        except (ToolError, ValueError, OSError) as e:   # one damaged file must not stop the others
+            failed += 1
+            msg = str(e).rstrip(".")
+            what = msg if msg.startswith("Can't") else "Can't check it: " + msg
+            _p(f"ERR  {f.name}: {what}. "
+               "'tonearm verify' tells you whether it's damaged.")
+            continue
+        mark = {"genuine": "OK  ", "lossy": "lossy", "inconclusive": "??  ", "dsd": "DSD "}.get(r.verdict, "WARN")
         flagged += r.verdict in ("suspect", "upsampled", "padded")
         _p(f"{mark} {f.name}: " + " ".join(r.messages))
+    if failed:
+        _p(f"{failed} file{'s' if failed != 1 else ''} couldn't be checked.")
+        return 1
     return 0 if not flagged else 2
 
 
 def cmd_spectrogram(args, s: Settings) -> int:
-    from .spectrum import spectrogram_png
+    from .probe import probe
+    from .spectrum import spectrogram_png, spectrogram_slices
+    failed = 0
     for f in _files(args):
         out = Path(args.output) if args.output and len(args.paths) == 1 else f.with_suffix(".spectrogram.png")
-        spectrogram_png(f, out)
+        try:
+            info = probe(f)
+            spectrogram_png(f, out, info=info)
+        except (ToolError, ValueError, OSError) as e:
+            failed += 1
+            _p(f"✗ {f.name}: Can't draw a spectrogram: {e}")
+            continue
         _p(f"{f.name} → {out}")
-    return 0
+        st = info.stream(0)
+        if st and spectrogram_slices(info.duration, st.sample_rate):
+            _p(f"  Long file: drawn from 1,200 short slices spread over all of it, so without axes. Time runs left "
+               f"to right; frequency runs from 0 Hz at the bottom to {st.sample_rate / 2000:g} kHz at the top.")
+    return 1 if failed else 0
 
 
 def cmd_convert(args, s: Settings) -> int:
@@ -383,6 +408,16 @@ def cmd_loudness(args, s: Settings) -> int:
     return rc
 
 
+def cmd_web(args, s: Settings) -> int:
+    from .server import DEFAULT_PORT, MissingWebPackages, run
+    try:
+        return run(args.host, DEFAULT_PORT if args.port is None else args.port, roots=args.root or None,
+                   open_browser=not args.no_browser, new_token=args.new_token, say=_p)
+    except MissingWebPackages as e:
+        _p(f"Error: {e}")
+        return 3
+
+
 # --------------------------------------------------------------------------- parser
 
 
@@ -488,6 +523,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", action="store_true", help="measure only")
     sp.add_argument("--clear", action="store_true", help="remove ReplayGain tags")
     sp.add_argument("-j", "--jobs", type=int)
+
+    sp = add("web", cmd_web, "start the web version on this computer and open it in the browser", paths=False)
+    sp.add_argument("--host", default="127.0.0.1", help="address to listen on (default: 127.0.0.1, this computer "
+                                                        "only; any other address needs the access token)")
+    sp.add_argument("--port", type=int, help="port (default: 8710, or the next free one; 0 picks any)")
+    sp.add_argument("--root", action="append", metavar="FOLDER",
+                    help="a folder the browser may open and add from (repeatable; default: your home folder)")
+    sp.add_argument("--no-browser", action="store_true", help="don't open the browser")
+    sp.add_argument("--new-token", action="store_true", help="make a new access token (other addresses only)")
     return p
 
 
