@@ -8,7 +8,8 @@ from urllib.parse import urlencode, parse_qsl
 
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from starlette.responses import (FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response,
+                                 StreamingResponse)
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
@@ -17,7 +18,7 @@ from .. import __version__
 from . import auth
 from .events import EventHub
 from .jobmanager import JOB_KINDS, JobManager
-from .state import Library, OutsideRoots, album_cover
+from .state import Library, OutsideRoots, album_cover, play_info
 
 STATIC_DIR = Path(__file__).with_name("static")
 
@@ -131,6 +132,39 @@ def _str_list(data: dict, key: str) -> list[str]:
     return v
 
 
+async def flac_stream(it, start: float):
+    """FFmpeg's FLAC output for this file, chunk by chunk; FFmpeg stops when the browser goes away."""
+    import subprocess
+
+    from anyio import CancelScope, to_thread
+
+    from .. import tools
+    cmd = [tools.find_tool("ffmpeg"), "-hide_banner", "-nostdin", "-v", "error"]
+    if start > 0:
+        cmd += ["-ss", f"{start:.3f}"]
+    audio_index = 0
+    if it.has_video or it.kind == "video":
+        from ..probe import probe
+        st = (await to_thread.run_sync(probe, it.path)).primary
+        audio_index = st.audio_index if st is not None else 0
+    cmd += ["-i", str(it.path), "-map", f"0:a:{audio_index}", "-vn", "-sn", "-dn", "-c:a", "flac",
+            "-compression_level", "0", "-f", "flac", "pipe:1"]
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            creationflags=tools._NO_WINDOW)
+    try:
+        while True:
+            chunk = await to_thread.run_sync(proc.stdout.read1, 65536)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.stdout.close()
+        with CancelScope(shield=True):          # still reap it when the browser went away (a cancelled request)
+            await to_thread.run_sync(proc.wait)
+
+
 MAX_COVER_SIZE = 2000
 
 
@@ -218,6 +252,42 @@ def create_app(library: Library, jobs: JobManager, *, require_token: bool = Fals
             data, mime = await run_in_threadpool(scale_image, data, mime, size_px)
         return Response(data, media_type=mime, headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
+    def _playable(ident: str):
+        it = library.get(ident)
+        if it is None:
+            return None, _error("No file with that ID. It may have been removed.", 404)
+        if it.kind == "cue":
+            return None, _error("Play the album: its one long file holds the tracks this cue sheet describes.", 409)
+        info = play_info(it)
+        if info["unplayable"]:
+            return None, _error(f"{info['unplayable']}. {info['why']}", 409)
+        if not it.path.is_file():
+            return None, _error(f"{it.path.name} isn't there any more. It may have been moved, renamed or "
+                                "deleted.", 404)
+        return it, None
+
+    async def audio(request: Request):
+        """The file as it is, for the browser to play (with Range support, so it can seek)."""
+        it, err = _playable(request.path_params["id"])
+        if err is not None:
+            return err
+        mime = (play_info(it)["mime"] or "application/octet-stream").split(";")[0]
+        return FileResponse(it.path, media_type=mime, headers={"Cache-Control": "no-cache"})
+
+    async def stream(request: Request):
+        """The file's audio as FLAC made on the fly (lossless), for formats the browser can't play itself.
+        `start` (seconds) begins further in: that's how the browser seeks in it."""
+        it, err = _playable(request.path_params["id"])
+        if err is not None:
+            return err
+        try:
+            start = max(0.0, float(request.query_params.get("start") or 0))
+        except ValueError:
+            return _error("'start' must be a number of seconds.", 400)
+        return StreamingResponse(flac_stream(it, start), media_type="audio/flac",
+                                 headers={"Cache-Control": "no-store", "Accept-Ranges": "none",
+                                          "X-Tonearm-Start": f"{start:.3f}"})
+
     async def start_job(request: Request):
         kind = request.path_params["kind"]
         make = JOB_KINDS.get(kind)
@@ -260,6 +330,8 @@ def create_app(library: Library, jobs: JobManager, *, require_token: bool = Fals
         Route("/api/library/items", remove, methods=["DELETE"]),
         Route("/api/browse", browse),
         Route("/api/items/{id}", get_item),
+        Route("/api/items/{id}/audio", audio),
+        Route("/api/items/{id}/stream", stream),
         Route("/api/albums/{id}/cover", cover),
         Route("/api/jobs", list_jobs),
         Route("/api/jobs/current", stop, methods=["DELETE"]),
