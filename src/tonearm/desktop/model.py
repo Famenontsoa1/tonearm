@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+import threading
+import time
 from pathlib import Path
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt, QTimer, Signal
 
 from .. import formats
-from ..library import (AUTH_LEVEL, SHORT_CODECS, WARN_VERDICTS, ChecksCache, FileItem, auth_to_dict, channels_word,
-                       codec_name, db, integrity_to_dict, item_issue, kind_of, load_item, long_quality, needs_attention,
-                       quality_kind, rate_short, short_quality, status_from_checks, track_gain_db)
+from ..library import (AUTH_LEVEL, SHORT_CODECS, WARN_VERDICTS, ChecksCache, FileItem, Loader, auth_to_dict,
+                       channels_word, codec_name, db, integrity_to_dict, item_issue, kind_of, load_item, long_quality,
+                       needs_attention, quality_kind, rate_short, short_quality, status_from_checks, track_gain_db)
 from .widgets import LEVEL_ROLE
 
 SORT_ROLE = Qt.UserRole + 2
@@ -30,8 +31,13 @@ class FileModel(QAbstractTableModel):
                ("Length", "length"), ("Status", "status")]
     STATUS_COL = 5
 
-    item_loaded = Signal(object)
+    items_loaded = Signal(list)       # files whose tags and details were just read, a batch at a time
     item_changed = Signal(object)
+    _wake = Signal()                  # loading thread -> UI thread: files are waiting to be shown
+
+    # Loaded files reach the window in batches, at most this often: one queued signal per file kept the UI thread
+    # waiting for the GIL thousands of times while a big library loaded.
+    BATCH_MS = 150
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -40,8 +46,15 @@ class FileModel(QAbstractTableModel):
         self._rows: dict[int, int] = {}
         self._order = 0
         self.cache = ChecksCache()
-        self._pool = ThreadPoolExecutor(max_workers=4)
-        self.item_loaded.connect(self._on_loaded)
+        self._loader = Loader(self._loaded, self.cache)
+        self._done: list[FileItem] = []
+        self._done_lock = threading.Lock()
+        self._woken = False
+        self._last_flush = 0.0
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setSingleShot(True)
+        self._flush_timer.timeout.connect(self._flush)
+        self._wake.connect(self._on_wake)
 
     # -- Qt API
     def rowCount(self, parent=QModelIndex()):
@@ -121,24 +134,49 @@ class FileModel(QAbstractTableModel):
         self.items.extend(new)
         self._reindex()
         self.endInsertRows()
-        for it in new:
-            self._pool.submit(self._load_async, it)
+        self._loader.submit(new)
         return new
 
     def _reindex(self) -> None:
         self._rows = {id(it): i for i, it in enumerate(self.items)}
 
-    def _load_async(self, it: FileItem) -> None:
-        load_item(it, self.cache)
-        self.item_loaded.emit(it)
+    def _loaded(self, it: FileItem) -> None:
+        """Loading thread: queue the file for the next batch; wake the UI thread once per batch."""
+        with self._done_lock:
+            self._done.append(it)
+            if self._woken:
+                return
+            self._woken = True
+        self._wake.emit()
 
-    def _on_loaded(self, it: FileItem) -> None:
-        self.refresh(it)
+    def _on_wake(self) -> None:
+        # the first file after a quiet spell shows at once; while files keep coming, a batch every BATCH_MS
+        wait = self.BATCH_MS - (time.monotonic() - self._last_flush) * 1000
+        self._flush_timer.start(max(0, int(wait)))
+
+    def _flush(self) -> None:
+        with self._done_lock:
+            batch, self._done = self._done, []
+            self._woken = False
+        self._last_flush = time.monotonic()
+        if not batch:
+            return
+        rows = sorted(r for r in map(self.row_of, batch) if r >= 0)
+        last = self.columnCount() - 1
+        start = prev = None
+        for r in rows + [None]:                   # one dataChanged per run of neighbouring rows
+            if start is not None and r != prev + 1:
+                self.dataChanged.emit(self.index(start, 0), self.index(prev, last))
+                start = None
+            if start is None:
+                start = r
+            prev = r
+        self.items_loaded.emit(batch)
 
     def reload(self, items: list[FileItem]) -> None:
         for it in items:
             it.loaded = False
-            self._pool.submit(self._load_async, it)
+        self._loader.submit(items)
 
     def find(self, path) -> FileItem | None:
         return self._index.get(str(Path(path).absolute()))
@@ -189,7 +227,8 @@ class FileModel(QAbstractTableModel):
         self.endResetModel()
 
     def shutdown(self) -> None:
-        self._pool.shutdown(wait=False, cancel_futures=True)
+        self._loader.shutdown()
+        self._flush_timer.stop()
         self.cache.save()
 
 

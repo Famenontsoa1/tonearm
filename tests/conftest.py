@@ -29,6 +29,22 @@ def ff(*args: str) -> None:
     subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *args], check=True)
 
 
+def write_dsf(path: Path, seconds: float = 0.5, rate: int = 2822400, channels: int = 2) -> Path:
+    """A valid DSF (DSD64 by default) with a random 1-bit payload: FFmpeg can read DSD but can't write it."""
+    import os
+    import struct
+    block = 4096
+    samples = int(rate * seconds)
+    blocks = ((samples + 7) // 8 + block - 1) // block
+    data_len = blocks * block * channels
+    fmt = struct.pack("<4sQIIIIIIQII", b"fmt ", 52, 1, 0, 2 if channels == 2 else 1, channels, rate, 1,
+                      samples, block, 0)
+    data = struct.pack("<4sQ", b"data", 12 + data_len)
+    head = struct.pack("<4sQQQ", b"DSD ", 28, 28 + len(fmt) + len(data) + data_len, 0)
+    path.write_bytes(head + fmt + data + os.urandom(data_len))
+    return path
+
+
 def noise(dur: float, rate: int, color: str = "pink", amp: float = 0.3, seed: int = 1) -> list[str]:
     return ["-f", "lavfi", "-i", f"anoisesrc=d={dur}:c={color}:r={rate}:a={amp}:seed={seed}"]
 

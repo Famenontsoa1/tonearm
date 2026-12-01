@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import time
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QMainWind
 from .. import APP_NAME, __version__
 from ..formats import CUE_EXTENSIONS, MEDIA_EXTENSIONS
 from ..jobs import Job, Skipped
+from ..library import forget_folder_images
 from ..scan import expand
 from ..settings import Settings
 from ..tools import INSTALL_HINTS, find_tool
@@ -134,8 +136,8 @@ class MainWindow(QMainWindow):
 
         self._regroup_timer = QTimer(self)
         self._regroup_timer.setSingleShot(True)
-        self._regroup_timer.setInterval(250)
         self._regroup_timer.timeout.connect(self._regroup)
+        self._regroup_cost = 0.0
         self._soft_timer = QTimer(self)
         self._soft_timer.setSingleShot(True)
         self._soft_timer.setInterval(400)
@@ -144,7 +146,7 @@ class MainWindow(QMainWindow):
         self._sel_timer.setSingleShot(True)
         self._sel_timer.setInterval(50)
         self._sel_timer.timeout.connect(self._update_inspector)
-        self.model.item_loaded.connect(lambda *_: self._schedule_regroup())
+        self.model.items_loaded.connect(lambda *_: self._schedule_regroup())
         for sig in (self.model.rowsInserted, self.model.rowsRemoved, self.model.modelReset):
             sig.connect(lambda *_: self._schedule_regroup())
         self.model.item_changed.connect(lambda *_: None if self._soft_timer.isActive() else self._soft_timer.start())
@@ -379,10 +381,19 @@ class MainWindow(QMainWindow):
     # ===================================================================== albums
 
     def _schedule_regroup(self) -> None:
+        # A rebuild holds the window for as long as it takes, and while a big library loads they come one after
+        # another: wait at least 3x as long as the last one took, so they never take over the window.
         if not self._regroup_timer.isActive():
-            self._regroup_timer.start()
+            self._regroup_timer.start(max(250, int(self._regroup_cost * 3000)))
 
     def _regroup(self) -> None:
+        t0 = time.perf_counter()
+        try:
+            self._rebuild_albums()
+        finally:
+            self._regroup_cost = time.perf_counter() - t0
+
+    def _rebuild_albums(self) -> None:
         self.albums = group_albums(self.model.items)
         self._by_key = {a.key: a for a in self.albums}
         self.library.set_albums(self.albums)
@@ -437,6 +448,9 @@ class MainWindow(QMainWindow):
         excluded = set(self.settings.library_excluded)
         if given is None:
             found = [f for f in found if str(f) not in excluded]
+        else:
+            forget_folder_images({os.path.dirname(str(f)) for f in found})    # added again: look for cover.jpg again
+            self._schedule_regroup()
         new = self.model.add_paths(found)
         if given is not None:
             if self.settings.remember_library:
@@ -919,13 +933,16 @@ class MainWindow(QMainWindow):
             res = [it.checks.get("auth", {}).get("verdict") for it, _ in st["results"]]
             gen = res.count("genuine")
             lossy = res.count("lossy")
+            dsd = res.count("dsd")
             flag = sum(1 for v in res if v in ("suspect", "upsampled", "padded"))
-            other = len(res) - gen - lossy - flag
+            other = len(res) - gen - lossy - dsd - flag
             parts = []
             if gen:
                 parts.append(f"{gen} look{'s' if gen == 1 else ''} genuine")
             if lossy:
                 parts.append(f"{lossy} lossy as expected")
+            if dsd:
+                parts.append(f"{dsd} DSD (check doesn't apply)")
             if other:
                 parts.append(f"{other} can't tell")
             parts.append(f"{flag} worth a look")
@@ -1155,6 +1172,7 @@ class MainWindow(QMainWindow):
             self.notify(msg + ".", "ok" if r.written else "warn")
             for p in r.written:
                 self.log(f"Saved {p}")
+            forget_folder_images(Path(p).parent for p in r.written)
             self._schedule_regroup()
 
         self.run_task("Saving cover art", lambda ctx: export_covers(paths, out_dir=out_dir, per_folder=per_folder),
@@ -1193,6 +1211,7 @@ class MainWindow(QMainWindow):
                 elif it and r.note == "copied":
                     self.model.set_status(it, f"Copied to {r.dst}", "ok")
             self._remember_moves({str(r.src): str(r.dst) for r in result if r.note == "moved"})
+            forget_folder_images()
             page.renamed(state.get("log"))
             self.notify(f"{count(len(result))} {'copied' if copy else 'renamed'}.", "ok")
             self._schedule_regroup()
@@ -1213,6 +1232,7 @@ class MainWindow(QMainWindow):
                     self.model.move_item(it, Path(src))
                     self.model.set_status(it, "Name restored", "ok")
             self._remember_moves(moved)
+            forget_folder_images()
             page.renamed(None)
             self.notify("Undo finished." if not problems else f"Undo finished with {count(len(problems), 'problem')}.",
                         "ok" if not problems else "warn")

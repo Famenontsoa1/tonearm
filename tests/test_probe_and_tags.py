@@ -88,3 +88,83 @@ def test_unsupported_container_reads_via_ffprobe_but_refuses_writes(media):
     assert ts.first("title") == "Clip"
     with pytest.raises(T.TagWriteUnsupported):
         T.write_tags(media["movie"], T.TagSet())
+
+
+def test_library_loads_videos_and_cue_sheets(media):
+    from tonearm.library import FileItem, load_item
+    video = load_item(FileItem(media["clip"], "video"))
+    assert video.has_video and not video.status.startswith("Can't read"), video.status
+    cue = load_item(FileItem(media["cue"], "cue"))
+    assert cue.tracks == 3 and cue.cue_audio == media["album"], cue.status
+
+
+def test_library_keeps_cover_references_not_bytes(media, copy):
+    from tonearm.library import FileItem, load_item
+    f = copy(media["flac16"])
+    front, back = T.Picture.from_file(media["cover"]), T.Picture.from_file(media["back"], type=4)
+    T.update_tags(f, {"album": "A"}, pictures=[front, back])
+    it = load_item(FileItem(f, "audio"))
+    ref = it.tags.front_cover()
+    assert isinstance(ref, T.PictureRef) and "data" not in T.PictureRef.__slots__
+    assert (ref.length, ref.size, ref.mime, ref.type) == (len(front.data), front.size, front.mime, 3)
+    assert ref.data == front.data and ref.sha1 == front.sha1 and ref.ext == ".jpg"
+    assert [p.type for p in it.tags.pictures] == [3, 4] and it.tags.pictures[1].data == back.data
+
+
+def test_library_reads_each_file_once(media, monkeypatch):
+    import tonearm.probe as P
+    from tonearm.library import FileItem, load_item
+    opens, probes = [], []
+    real_open, real_probe = T._open, P.probe
+    monkeypatch.setattr(T, "_open", lambda p: opens.append(p) or real_open(p))
+    monkeypatch.setattr(P, "probe", lambda p, *a, **k: probes.append(p) or real_probe(p, *a, **k))
+    it = load_item(FileItem(media["flac16"], "audio"))
+    assert it.taggable and it.format == "FLAC" and (len(opens), len(probes)) == (1, 0)
+    opens.clear()
+    mkv = load_item(FileItem(media["movie"], "video"))       # mutagen can't read MKV: one ffprobe run does it all
+    assert not mkv.taggable and mkv.has_video and (len(opens), len(probes)) == (1, 1), mkv.status
+
+
+def test_loader_reads_tags_on_one_thread_and_waits_for_ffprobe_on_others(media):
+    import threading
+    from tonearm import library as L
+    from tonearm.library import FileItem, Loader, needs_ffprobe
+    L.forget_folder_images()
+    files = [FileItem(media[k], "audio") for k in ("flac16", "flac24", "mp3", "opus", "aac", "wav16")]
+    files += [FileItem(media[k], "video") for k in ("clip", "movie", "cam")]
+    assert [needs_ffprobe(i) for i in files].count(True) == 3
+    seen, lock, finished = {}, threading.Lock(), threading.Event()
+
+    def done(it):
+        with lock:
+            seen[it.path.name] = threading.current_thread().name
+            if len(seen) == len(files):
+                finished.set()
+    loader = Loader(done)
+    loader.submit(files)
+    assert finished.wait(30)
+    loader.shutdown()
+    assert all(i.loaded and not i.status.startswith("Can't read") for i in files)
+    tag_threads = {seen[i.path.name] for i in files if not needs_ffprobe(i)}
+    assert len(tag_threads) == 1 and tag_threads.pop().startswith("tonearm-load")
+    assert all(seen[i.path.name].startswith("tonearm-probe") for i in files if needs_ffprobe(i))
+    assert L._FOLDER_IMG.get(str(media["flac16"].parent)) == media["cover"]   # looked up while loading, not later
+
+
+def test_album_rebuilds_remember_folder_images(media, copy, tmp_path, monkeypatch):
+    import os
+    from tonearm import library as L
+    f = copy(media["flac16"], folder="Album")
+    T.update_tags(f, {"album": "A", "albumartist": "B"})
+    items = [L.load_item(L.FileItem(f, "audio"))]
+    listed = []
+    real = os.scandir
+    monkeypatch.setattr(L.os, "scandir", lambda p: listed.append(p) or real(p))
+    L.forget_folder_images()
+    assert not L.group_albums(items)[0].has_cover and len(listed) == 1
+    (tmp_path / "Album" / "cover.jpg").write_bytes(media["cover"].read_bytes())
+    albums = L.group_albums(items)
+    L.suggestions(albums, items)
+    assert not albums[0].has_cover and len(listed) == 1        # rebuilding the albums doesn't list folders again
+    L.forget_folder_images([tmp_path / "Album" / "CD1"])        # a folder inside it: the ones above are forgotten too
+    assert L.group_albums(items)[0].has_cover and len(listed) == 2

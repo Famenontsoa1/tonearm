@@ -642,6 +642,11 @@ class TrackModel(QAbstractListModel):
             idx = self.index(r)
             self.dataChanged.emit(idx, idx)
 
+    def changed_many(self, items: list[FileItem]) -> None:
+        rows = [r for r in (self._rows.get(id(it)) for it in items) if r is not None]
+        if rows:
+            self.dataChanged.emit(self.index(min(rows)), self.index(max(rows)))
+
 
 def track_columns(width: int) -> dict[str, tuple[float, float]]:
     """x, width of each column of the track list."""
@@ -954,6 +959,7 @@ class AlbumPage(Page):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.scroll)
         main.model.item_changed.connect(self.tracks.model_.changed)
+        main.model.items_loaded.connect(self.tracks.model_.changed_many)
         main.covers.ready.connect(lambda *_: self._refresh_cover())
 
     def _ensure_visible(self, idx, _prev=None) -> None:
@@ -1222,7 +1228,8 @@ class FilesPage(Page):
         QTimer.singleShot(0, self._columns)
 
     def refresh(self) -> None:
-        self.proxy.refilter()
+        if self.proxy.kinds or self.proxy.attention or self.proxy.query:
+            self.proxy.refilter()       # with no filter every row shows anyway: refiltering 10,000 rows took 0.2 s
         self.update_counts()
 
     def _item(self, proxy_index) -> FileItem:

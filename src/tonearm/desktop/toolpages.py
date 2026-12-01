@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -149,19 +150,27 @@ def recolor(png: Path) -> QImage:
 
 
 class Spectrograms(QObject):
-    """Renders spectrograms in the background, one at a time, and keeps them for the session."""
+    """Renders spectrograms in the background, one at a time.
+
+    Keeps the last MAX_IMAGES drawn images (older ones are read back from their PNG when needed), and skips
+    renders nobody is waiting for any more, so clicking quickly through a long list doesn't queue FFmpeg runs."""
 
     ready = Signal(str)
     failed = Signal(str, str)
+    _done = Signal(str, str, object, str)        # key, path, image, png: back to the UI thread
     W, H = 1200, 520
+    MAX_IMAGES = 12          # 1200 x 520 images, about 2.5 MB each
+    WANTED = 3               # renders still worth doing: the last few files asked for
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._pool = ThreadPoolExecutor(max_workers=1)
-        self._images: dict[str, QImage] = {}
+        self._images: OrderedDict[str, QImage] = OrderedDict()
         self._pngs: dict[str, Path] = {}
         self._pending: set[str] = set()
+        self._wanted: deque[str] = deque(maxlen=self.WANTED)
         self._dir = Path(tempfile.mkdtemp(prefix="tonearm-spectrograms-"))
+        self._done.connect(self._store)
 
     def key(self, p: Path) -> str:
         try:
@@ -173,7 +182,11 @@ class Spectrograms(QObject):
     def image(self, p: Path) -> QImage | None:
         k = self.key(p)
         if k in self._images:
+            self._images.move_to_end(k)
             return self._images[k]
+        if k in self._wanted:
+            self._wanted.remove(k)
+        self._wanted.append(k)
         if k not in self._pending:
             self._pending.add(k)
             self._pool.submit(self._render, p, k)
@@ -184,17 +197,25 @@ class Spectrograms(QObject):
 
     def _render(self, p: Path, k: str) -> None:
         from ..spectrum import spectrogram_png
-        out = self._dir / f"{abs(hash(k))}.png"
-        try:
-            spectrogram_png(p, out, width=self.W, height=self.H, legend=False, color="green")
-            img = recolor(out)
-            self._images[k] = img
-            self._pngs[k] = out
-            self.ready.emit(str(p))
-        except Exception as e:  # missing ffmpeg, unreadable file...
-            self.failed.emit(str(p), str(e))
-        finally:
+        if k not in self._wanted:                    # the person has moved on: don't run FFmpeg for it
             self._pending.discard(k)
+            return
+        out = self._pngs.get(k) or self._dir / f"{abs(hash(k))}.png"
+        try:
+            if not out.exists():
+                spectrogram_png(p, out, width=self.W, height=self.H, legend=False, color="green")
+            self._done.emit(k, str(p), recolor(out), str(out))
+        except Exception as e:  # missing ffmpeg, unreadable file...
+            self._pending.discard(k)
+            self.failed.emit(str(p), str(e))
+
+    def _store(self, k: str, path: str, img, png: str) -> None:
+        self._pending.discard(k)
+        self._pngs[k] = Path(png)
+        self._images[k] = img
+        while len(self._images) > self.MAX_IMAGES:
+            self._images.popitem(last=False)
+        self.ready.emit(path)
 
     def shutdown(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
@@ -256,6 +277,8 @@ class SpectrogramView(QWidget):
         p.restore()
         it = self.item
         sr = (it.qi.sample_rate if it.qi else 0) or 44100
+        if it.qi and it.qi.codec == "dsd":
+            sr //= 8            # read from the file, this is the DSD rate; FFmpeg decodes DSD to PCM at 1/8 of it
         nyq = sr / 2
         p.setFont(theme.font(11))
         p.setPen(QColor(theme.TEXT3))
@@ -303,7 +326,8 @@ def codec_name_long(it: FileItem) -> str:
 
 VERDICT_KICKER = {"genuine": ("Looks genuine", "ok"), "suspect": ("Worth a look", "warn"),
                   "upsampled": ("Worth a look", "warn"), "padded": ("Worth a look", "warn"),
-                  "lossy": ("Lossy file", "idle"), "inconclusive": ("Can't tell", "idle")}
+                  "lossy": ("Lossy file", "idle"), "inconclusive": ("Can't tell", "idle"),
+                  "dsd": ("DSD file", "idle")}
 
 
 def verdict_title(a: dict) -> str:
@@ -325,6 +349,8 @@ def verdict_title(a: dict) -> str:
         return "Looks genuine"
     if v == "lossy":
         return "Nothing unusual"
+    if v == "dsd":
+        return "This check doesn't apply to DSD"
     return "Can't tell for sure"
 
 
@@ -338,6 +364,8 @@ def verdict_hint(a: dict) -> str:
         return "The extra bits are zeros: the file is bigger without sounding any different."
     if v == "lossy":
         return "Lossy files always lose some treble. This one looks as expected."
+    if v == "dsd":
+        return "It looks for lossy or upsampled sources in PCM audio. DSD’s noise shaping fills the high frequencies."
     if v == "inconclusive":
         return "Many recordings simply have little high-frequency sound."
     return "The sound fills the range this format can hold."
@@ -497,6 +525,8 @@ def result_text(it: FileItem) -> tuple[str, str]:
         txt = f"Looks genuine, reaches {cut / 1000:.1f} kHz" if cut else "Looks genuine"
     elif v == "lossy":
         txt = "Lossy file, nothing unusual"
+    elif v == "dsd":
+        txt = "DSD file, check doesn't apply"
     else:
         txt = "Can't tell: treble fades out early"
     lv = AUTH_LEVEL.get(v, "idle")
@@ -609,6 +639,7 @@ class QualityPage(ToolPage):
         res.addWidget(self.list, 1)
         self.col.addLayout(res, 2)
         main.model.item_changed.connect(self._item_changed)
+        main.model.items_loaded.connect(self._items_loaded)
         self._summary_timer = QTimer(self)
         self._summary_timer.setSingleShot(True)
         self._summary_timer.setInterval(150)
@@ -651,6 +682,11 @@ class QualityPage(ToolPage):
             self.card.set_item(it)
             self.view.update()
         self._summary_timer.start()
+
+    def _items_loaded(self, items: list[FileItem]) -> None:
+        shown = [it for it in items if id(it) in self.model._rows]
+        for it in shown:
+            self._item_changed(it)
 
     def _summary(self) -> None:
         checked = [i for i in self.scope if i.checks.get("auth")]
