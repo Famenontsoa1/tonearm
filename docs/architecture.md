@@ -39,6 +39,48 @@ verdicts and the same promises about what happens to your audio.
 
 Rule: nothing in the engine imports Qt or a web framework.
 
+## Playback
+
+```
+ desktop app, tonearm play                         audio process: python -m tonearm.playback
+ ┌─────────────────────────────┐  JSON lines on   ┌───────────────────────────────────────────┐
+ │ playback/client.py  Player  │ ─ stdin/stdout ─▶│ playback/engine.py                        │
+ │ playback/queue.py   queue   │ ◀──── events ─── │ FFmpeg decodes → ring buffer → PortAudio  │
+ └─────────────────────────────┘                  │ (sounddevice) → the output device         │
+                                                  └───────────────────────────────────────────┘
+```
+
+- **Its own process**, so the audio callback never waits for the app (Python's GIL, Qt painting,
+  a big job), and a crash in a sound driver can't take the app down. When the process dies, the
+  app says so once and the next command starts a new one with the same settings. A frozen app
+  starts itself again with `--tonearm-audio-service`.
+- **Decoding**: FFmpeg turns each file into raw PCM in the format picked for the device
+  (`outputs.py` chooses it and words it). The next track is decoded into the same buffer before
+  the current one ends, so tracks in the same format play gapless; a new format reopens the output.
+- **Bit-perfect mode**: exclusive access (WASAPI exclusive on Windows, Core Audio hog mode plus
+  switching the device to the file's rate on macOS, an ALSA `hw:` device on Linux), samples as
+  integers, only ever widened (16-bit into a 24- or 32-bit device is exact), volume fixed, no
+  dither. The engine hashes what it hands to PortAudio and, for a FLAC played from the start in
+  its own bit depth, compares that with the MD5 stored in the file when it ends. Tested here through PortAudio and ALSA (captured output is
+  bit-identical to the file); the Windows and macOS paths are written to their APIs but not yet
+  tried on real hardware.
+- **Shared mode**: float32 at the file's rate through the system's mixer; volume is a gain on the
+  samples (`v³`, so the slider feels even).
+- **Writing to a file that plays**: Windows can't write a file another process has open, so
+  before tags, ReplayGain or renames the desktop asks the engine to `release` it (and the device),
+  then resumes from the same position with the file's new path.
+- **Not yet**: DSD (as PCM, or DoP) and Dolby/DTS passthrough. `playback.unplayable_reason()` says
+  so in words, and the queue skips those files.
+- The engine is driven by commands (`play`, `next`, `pause`, `seek`, `config`, `release`…) and
+  answers with events (`state`, `position`, `track`, `output`, `verified`, `ended`, `error`).
+  `TONEARM_AUDIO_OUTPUT=null` swaps PortAudio for a test output (the tests use it).
+
+In the browser the browser plays: `GET /api/items/{id}/audio` sends the file as it is (with Range
+requests, so it can seek) when `canPlayType` says the browser can read it; otherwise
+`GET /api/items/{id}/stream?start=` sends FLAC made by FFmpeg as it plays (seeking asks for a new
+stream). Every item says which (`play` in `/api/library`). Browsers mix and may resample, so the
+web player bar says it isn't bit-perfect and points to the desktop app.
+
 ## The desktop app
 
 See `CLAUDE.md` for the moving parts. It runs the engine in worker threads and reports progress
@@ -72,6 +114,7 @@ Sketch of the API:
 | `GET /api/browse?path=` | Folder picker contents, limited to allowed roots |
 | `GET /api/albums/{id}/cover?size=` | Cover art (or generated artwork) |
 | `GET /api/items/{id}/spectrogram.png` | Spectrogram, rendered once and cached |
+| `GET /api/items/{id}/audio`, `GET /api/items/{id}/stream?start=` | The file for the browser to play (Range requests), or its audio as FLAC made as it plays |
 | `POST /api/convert/plan` | The Convert sheet's promise line and blocked state, from `convert.plan_batch` |
 | `POST /api/jobs/{convert,check,verify,loudness,split,extract,tags,rename,undo,covers,export}` | Start a job; returns its ID |
 | `DELETE /api/jobs/current` | Stop |

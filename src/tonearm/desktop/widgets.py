@@ -160,37 +160,52 @@ class IconButton(KeyFocus, QAbstractButton):
 
 
 class RoundAction(KeyFocus, QAbstractButton):
-    """The big round accent button (the album's main action)."""
+    """The big round accent button (the album's main action); `filled=False` draws a quieter outlined one."""
 
-    def __init__(self, icon_name: str, tooltip: str, size: int = 56, parent=None):
+    def __init__(self, icon_name: str, tooltip: str, size: int = 56, parent=None, filled: bool = True):
         super().__init__(parent)
         self.icon_name = icon_name
+        self.filled = filled
         self.setToolTip(tooltip)
         self.setAccessibleName(tooltip)
         self.setFixedSize(size, size)
         self.setCursor(Qt.PointingHandCursor)
 
+    def set_icon(self, name: str, tooltip: str | None = None) -> None:
+        self.icon_name = name
+        if tooltip:
+            self.setToolTip(tooltip)
+            self.setAccessibleName(tooltip)
+        self.update()
+
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        c = QColor(theme.accent() if self.isEnabled() else "#2C3439")
-        if self.isDown():
-            c = c.darker(112)
-        elif self.underMouse():
-            c = c.lighter(108)
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         if self.underMouse() and self.isEnabled():
             r = r.adjusted(-0.5, -0.5, 0.5, 0.5)
-        p.setPen(Qt.NoPen)
-        p.setBrush(c)
-        p.drawEllipse(r)
+        if self.filled:
+            c = QColor(theme.accent() if self.isEnabled() else "#2C3439")
+            if self.isDown():
+                c = c.darker(112)
+            elif self.underMouse():
+                c = c.lighter(108)
+            p.setPen(Qt.NoPen)
+            p.setBrush(c)
+            p.drawEllipse(r)
+            icon_color = theme.ON_ACCENT if self.isEnabled() else theme.IDLE
+        else:
+            p.setPen(QPen(QColor(theme.LINE2), 1.2))
+            p.setBrush(QColor(theme.RAISED2) if self.underMouse() and self.isEnabled() else Qt.NoBrush)
+            p.drawEllipse(r.adjusted(0.6, 0.6, -0.6, -0.6))
+            icon_color = (theme.WHITE if self.underMouse() else theme.TEXT) if self.isEnabled() else theme.IDLE
         if self.ring():
-            p.setPen(QPen(QColor(theme.WHITE), 2))
+            p.setPen(QPen(QColor(theme.WHITE if self.filled else "#8FE6D6"), 2))
             p.setBrush(Qt.NoBrush)
             p.drawEllipse(r.adjusted(3, 3, -3, -3))
-        s = int(self.width() * 0.46)
+        s = int(self.width() * (0.46 if self.filled else 0.4))
         p.drawPixmap(QPoint((self.width() - s) // 2, (self.height() - s) // 2),
-                     icons.pixmap(self.icon_name, theme.ON_ACCENT if self.isEnabled() else theme.IDLE, s, 2.2))
+                     icons.pixmap(self.icon_name, icon_color, s, 2.2))
         p.end()
 
     def enterEvent(self, e):

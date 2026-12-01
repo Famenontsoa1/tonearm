@@ -11,8 +11,14 @@ files never leave the machine.
 ## What's here so far
 
 Vite + React + TypeScript. The Albums grid (filters, sort, "Worth a look", search from the
-sidebar) and the album page (header band, actions, track list). The other sidebar pages say
-"Not built yet".
+sidebar), the album page (header band, actions, track list) and playback: a player bar, a queue
+and play buttons, like the desktop app's. The other sidebar pages say "Not built yet".
+
+The browser plays the sound itself. `src/player.ts` gives it the file as it is
+(`/api/items/{id}/audio`) when `canPlayType` says it can, otherwise FLAC made by the server as it
+plays (`/api/items/{id}/stream?start=`), and falls back to that when the browser fails on a file.
+Its queue follows the same rules as `src/tonearm/playback/queue.py`. The player bar says plainly
+that a browser isn't bit-perfect. In the demo library nothing plays: it needs the server.
 
 It reads `GET /api/library` from the server in `src/tonearm/server/` (`src/api.ts` turns the
 snapshot into the shapes in `src/types.ts`). When no server answers, it shows a demo library
@@ -33,7 +39,8 @@ src/types.ts          what the UI expects from /api/library (guessed)
 src/api.ts            loads the library, or the demo when there's no server
 src/art.ts            generated artwork and header band colour (ports of desktop/albums.py)
 src/styles.css        tokens from docs/design.md and all styles
-src/components/       sidebar, job bar, meter, cover, icons
+src/player.ts         playback: the audio element, the queue, media keys, the words for the sound's path
+src/components/       sidebar, job bar, meter, cover, icons, player bar, queue panel
 src/pages/            AlbumsPage, AlbumPage
 src/fonts/            the same OFL fonts as src/tonearm/desktop/fonts/
 ```

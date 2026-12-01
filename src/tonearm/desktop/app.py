@@ -11,8 +11,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QKeySequence, QPainter
-from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QMainWindow, QMenu, QStackedWidget,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QFileDialog, QHBoxLayout, QMainWindow, QMenu,
+                               QStackedWidget, QVBoxLayout, QWidget)
 
 from .. import APP_NAME, __version__
 from ..formats import CUE_EXTENSIONS, MEDIA_EXTENSIONS
@@ -28,6 +28,7 @@ from .inspector import Inspector
 from .jobbar import JobBar
 from .model import FileItem, FileModel, auth_to_dict, integrity_to_dict, needs_attention, status_from_checks
 from .pages import AlbumPage, FilesPage, LibraryPage
+from .player import PlayerBar, PlayerController, QueuePanel
 from .sheets import FORMAT_WORDS, ConvertSheet, DetailsSheet, FilenameSheet, LogWindow, SettingsSheet, ask, tell
 from .sidebar import Sidebar
 from .toolpages import ExtractPage, LoudnessPage, QualityPage, RenamePage, Spectrograms
@@ -87,6 +88,7 @@ class MainWindow(QMainWindow):
         self.covers = CoverCache(self)
         self.spectrograms = Spectrograms(self)
         self.log_window = LogWindow(self)
+        self.playback = PlayerController(self)
 
         root = QWidget()
         root.setObjectName("root")
@@ -99,10 +101,18 @@ class MainWindow(QMainWindow):
         self.sidebar = Sidebar(self.covers)
         self.stack = QStackedWidget()
         self.inspector = Inspector(self)
+        self.queue_panel = QueuePanel(self.playback)
+        self.queue_panel.setVisible(False)
         top.addWidget(self.sidebar)
         top.addWidget(self.stack, 1)
         top.addWidget(self.inspector)
+        top.addWidget(self.queue_panel)
         v.addLayout(top, 1)
+        self.player_bar = PlayerBar(self.playback, self)
+        pb = QHBoxLayout()
+        pb.setContentsMargins(8, 0, 8, 8)
+        pb.addWidget(self.player_bar)
+        v.addLayout(pb)
         self.jobbar = JobBar()
         v.addWidget(self.jobbar)
         self.setCentralWidget(root)
@@ -133,6 +143,11 @@ class MainWindow(QMainWindow):
         self.jobbar.stop_clicked.connect(self.stop)
         self.jobbar.log_clicked.connect(self.show_log)
         self.scanned.connect(self._scanned)
+        self.player_bar.queue_toggled.connect(self.set_queue_visible)
+        self.player_bar.open_current.connect(self._open_playing_album)
+        self.queue_panel.close_clicked.connect(lambda: self.set_queue_visible(False))
+        self.playback.changed.connect(self._playback_changed)
+        self.playback.queue_changed.connect(self._playback_changed)
 
         self._regroup_timer = QTimer(self)
         self._regroup_timer.setSingleShot(True)
@@ -208,6 +223,30 @@ class MainWindow(QMainWindow):
         act(a, "Check quality", lambda: self.check_quality(self.target_items(), self.context_title()), "Ctrl+K")
         act(a, "Measure loudness", lambda: self.measure_loudness(self.target_items(), self.context_title()))
         act(a, "Tags from file names…", self._from_filenames)
+
+        pm = mb.addMenu("Playback")
+        self.act_play = act(pm, "Play", self._play_pause_key, "Space")
+        act(pm, "Next track", self.playback.next, "Ctrl+Right")
+        act(pm, "Previous track", self.playback.previous, "Ctrl+Left")
+        act(pm, "Stop", self.playback.stop)
+        pm.addSeparator()
+        act(pm, "Volume up", lambda: self.playback.nudge_volume(0.1), "Ctrl+Up")
+        act(pm, "Volume down", lambda: self.playback.nudge_volume(-0.1), "Ctrl+Down")
+        pm.addSeparator()
+        self.act_bitperfect = act(pm, "Bit-perfect playback", lambda c: self.playback.set_bitperfect(c))
+        self.act_bitperfect.setCheckable(True)
+        self.act_bitperfect.setChecked(self.playback.bitperfect)
+        self.act_shuffle = act(pm, "Shuffle", lambda c: self.playback.set_shuffle(c))
+        self.act_shuffle.setCheckable(True)
+        rm = pm.addMenu("Repeat")
+        self.repeat_acts = {}
+        for mode, text in (("off", "Off"), ("all", "The whole queue"), ("one", "This track")):
+            a_ = act(rm, text, lambda _=False, m=mode: self.playback.set_repeat(m))
+            a_.setCheckable(True)
+            self.repeat_acts[mode] = a_
+        pm.addSeparator()
+        self.act_queue = act(pm, "Queue", lambda c: self.set_queue_visible(c), "Ctrl+Alt+U")
+        self.act_queue.setCheckable(True)
 
         vm = mb.addMenu("View")
         act(vm, "Albums", lambda: self.show_page("albums"), "Ctrl+1")
@@ -363,9 +402,50 @@ class MainWindow(QMainWindow):
         self.act_details.setChecked(bool(visible))
         self._apply_inspector()
 
+    def set_queue_visible(self, visible: bool) -> None:
+        visible = bool(visible) and self.playback.active
+        self.queue_panel.setVisible(visible)
+        for w in (self.player_bar.btn_queue, self.act_queue):
+            w.blockSignals(True)
+            w.setChecked(visible)
+            w.blockSignals(False)
+        self._apply_inspector()
+
+    def _open_playing_album(self) -> None:
+        it = self.playback.current
+        if it is not None:
+            self.reveal_item(it)
+
+    def album_of(self, item) -> Album | None:
+        for a in self.albums:
+            if any(i is item for i in a.items):
+                return a
+        return None
+
+    def _play_pause_key(self) -> None:
+        """Space plays and pauses, except where it means something else: a focused button or list box."""
+        w = QApplication.focusWidget()
+        if isinstance(w, QAbstractButton) and w.isVisible() and w is not self.player_bar.btn_play:
+            w.click()
+            return
+        if isinstance(w, QComboBox) and w.isVisible():
+            w.showPopup()
+            return
+        self.playback.toggle()
+
+    def _playback_changed(self) -> None:
+        pb = self.playback
+        self.act_play.setText("Pause" if pb.playing else "Play")
+        self.act_bitperfect.setChecked(pb.bitperfect)
+        self.act_shuffle.setChecked(pb.queue.shuffle)
+        for mode, a in self.repeat_acts.items():
+            a.setChecked(pb.queue.repeat == mode)
+        if not pb.active and self.queue_panel.isVisible():
+            self.set_queue_visible(False)
+
     def _apply_inspector(self) -> None:
         page = self.stack.currentWidget()
-        show = self.settings.show_details and page in (self.album_page, self.files)
+        show = self.settings.show_details and page in (self.album_page, self.files) and not self.queue_panel.isVisible()
         self.inspector.setVisible(show)
         self.album_page.btn_panel.setVisible(not self.settings.show_details)
         if show:
@@ -576,6 +656,7 @@ class MainWindow(QMainWindow):
     def open_settings(self, tab: int = 0) -> None:
         sheet = SettingsSheet(self, tab)
         sheet.exec()
+        self.playback.apply_tool_paths()
 
     def apply_accent(self, key: str) -> None:
         app = QApplication.instance()
@@ -627,13 +708,17 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, starter)
 
     def run_batch(self, title: str, prepare, describe, on_finished=None, *, done_title: str | None = None,
-                  working: str = "Working…", summarize=None, cover=None, action=None) -> None:
-        """Run file jobs in parallel. describe(result, item) returns (status, level[, detail])."""
+                  working: str = "Working…", summarize=None, cover=None, action=None, writes=None) -> None:
+        """Run file jobs in parallel. describe(result, item) returns (status, level[, detail]). `writes`: the files
+        the jobs change, which the player lets go of while they run."""
         self._start_or_queue(lambda: self._run_batch(title, prepare, describe, on_finished, done_title, working,
-                                                     summarize, cover, action), title)
+                                                     summarize, cover, action, writes), title)
 
-    def _run_batch(self, title, prepare, describe, on_finished, done_title, working, summarize, cover, action):
+    def _run_batch(self, title, prepare, describe, on_finished, done_title, working, summarize, cover, action,
+                   writes=None):
         self._set_busy(True)
+        if writes:
+            self.playback.hold(writes)
         th = BatchThread(prepare, self.settings.jobs, self)
         self._thread = th
         t0 = time.monotonic()
@@ -730,6 +815,8 @@ class MainWindow(QMainWindow):
             self.model.cache.save()
             if on_finished and not th.cancel.cancelled:
                 on_finished()
+            if writes:
+                self.playback.unhold()
             self._next_in_queue()
 
         th.prepared.connect(prepared)
@@ -743,11 +830,14 @@ class MainWindow(QMainWindow):
         th.finished.connect(finished)
         th.start()
 
-    def run_task(self, title: str, fn, on_success, on_fail=None, *, done_title: str | None = None) -> None:
-        self._start_or_queue(lambda: self._run_task(title, fn, on_success, on_fail, done_title), title)
+    def run_task(self, title: str, fn, on_success, on_fail=None, *, done_title: str | None = None,
+                 writes=None) -> None:
+        self._start_or_queue(lambda: self._run_task(title, fn, on_success, on_fail, done_title, writes), title)
 
-    def _run_task(self, title, fn, on_success, on_fail, done_title):
+    def _run_task(self, title, fn, on_success, on_fail, done_title, writes=None):
         self._set_busy(True)
+        if writes:
+            self.playback.hold(writes)
         th = TaskThread(fn, self)
         self._thread = th
         result: dict = {}
@@ -778,6 +868,8 @@ class MainWindow(QMainWindow):
                 self.log(f"{title}: {msg}")
                 if on_fail:
                     on_fail(msg)
+            if writes:
+                self.playback.unhold()
             self._next_in_queue()
 
         th.finished.connect(finished)
@@ -895,7 +987,7 @@ class MainWindow(QMainWindow):
         self.run_batch("Saving tags", prepare, lambda res, it: ("Tags saved" if res.value else "Tags unchanged", "ok"),
                        lambda: self.model.reload(items), done_title="Tags saved", working="Saving…",
                        summarize=lambda st: f"Tags written to {count(st['ok'])}"
-                       + (f", {st['failed']} failed" if st["failed"] else ""))
+                       + (f", {st['failed']} failed" if st["failed"] else ""), writes=[it.path for it in items])
 
     def _from_filenames(self) -> None:
         items = [i for i in self.target_items({"audio", "video"}) if i.taggable]
@@ -1065,7 +1157,7 @@ class MainWindow(QMainWindow):
                                    else f"Measured {count(ok, 'track')}", "ok" if ok == len(results) else "warn")
 
             self.run_task("Writing ReplayGain tags" if opts.write else "Working out album loudness", write, show,
-                          done_title="Loudness finished")
+                          done_title="Loudness finished", writes=[i.path for i in items] if opts.write else None)
 
         self.run_batch("Measuring loudness", prepare, describe, finished, done_title="Loudness measured",
                        working="Measuring…")
@@ -1086,7 +1178,8 @@ class MainWindow(QMainWindow):
 
         self.run_batch("Removing ReplayGain tags", prepare,
                        lambda res, it: ("ReplayGain removed" if res.value else "No ReplayGain tags", "ok"),
-                       lambda: self.model.reload(items), done_title="ReplayGain tags removed", working="Removing…")
+                       lambda: self.model.reload(items), done_title="ReplayGain tags removed", working="Removing…",
+                       writes=[it.path for it in items])
 
     # -- extract, split, export
     def extract_audio(self, videos: list[FileItem], opts) -> None:
@@ -1216,7 +1309,8 @@ class MainWindow(QMainWindow):
             self.notify(f"{count(len(result))} {'copied' if copy else 'renamed'}.", "ok")
             self._schedule_regroup()
 
-        self.run_task("Renaming", run, done, done_title="Renamed")
+        self.run_task("Renaming", run, done, done_title="Renamed",
+                      writes=None if copy else [r.src for r in plan])
 
     def undo_renames(self, log: Path, page) -> None:
         from .. import organize
@@ -1240,7 +1334,8 @@ class MainWindow(QMainWindow):
                 self.log(p)
             self._schedule_regroup()
 
-        self.run_task("Undoing rename", lambda ctx: organize.undo(log), done, done_title="Rename undone")
+        self.run_task("Undoing rename", lambda ctx: organize.undo(log), done, done_title="Rename undone",
+                      writes=list(by_dst))
 
     def _remember_moves(self, moves: dict[str, str]) -> None:
         """Keep the remembered library pointing at files that were moved."""
@@ -1267,6 +1362,7 @@ class MainWindow(QMainWindow):
                 self._thread.wait(5000)
         self.settings.window_geometry = bytes(self.saveGeometry().toBase64()).decode()
         self.settings.save()
+        self.playback.shutdown()
         self.model.shutdown()
         self.covers.shutdown()
         self.spectrograms.shutdown()

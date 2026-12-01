@@ -27,6 +27,19 @@ export interface Track {
   status: string;
   level: Level;
   attention: boolean;
+  /** How the browser can play it (server/state.py play_info). Missing in the demo library. */
+  play?: PlayInfo;
+}
+
+export interface PlayInfo {
+  /** MIME type of the file as it is, for canPlayType; null when only FLAC made on the fly will do. */
+  mime: string | null;
+  /** "DSD can't be played yet", or null when it can be played. */
+  unplayable: string | null;
+  /** Why not, in a sentence. */
+  why: string | null;
+  /** What sending it as FLAC made on the fly does to the sound. */
+  stream: string;
 }
 
 export interface Album {

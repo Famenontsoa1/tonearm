@@ -247,3 +247,90 @@ def test_cli_web_without_packages(monkeypatch, capsys):
     monkeypatch.setattr(srv, "check_packages", missing)
     assert main(["web", "--no-browser"]) == 3
     assert "tonearm[web]" in capsys.readouterr().out
+
+
+def test_browser_playback(server, music, tmp_path):
+    """The file as it is (with ranges, so the browser can seek), or FLAC made on the fly: the same audio."""
+    from conftest import pcm, write_dsf
+    app, lib, jobs = server
+    write_dsf(music / "Album" / "dsd.dsf")
+    c = TestClient(app, base_url=LOCAL)
+    post(c, "/api/library/add", {"paths": [str(music)]})
+    wait_loaded(lib, 7)
+    by_name = {i["name"]: i for i in c.get("/api/library").json()["items"]}
+    flac = by_name["flac16.flac"]
+    assert flac["play"]["mime"] == "audio/flac" and flac["play"]["unplayable"] is None
+    assert "lossless: the sound doesn't change" in flac["play"]["stream"]
+    assert by_name["mp3.mp3"]["play"]["mime"] == "audio/mpeg"
+    assert by_name["clip.mp4"]["play"]["mime"] is None          # a video: its sound comes as FLAC
+    assert "decodes it" in by_name["clip.mp4"]["play"]["stream"]
+    assert by_name["dsd.dsf"]["play"]["unplayable"] == "DSD can't be played yet"
+
+    src = music / "Album" / "flac16.flac"
+    r = c.get(f"/api/items/{flac['id']}/audio", headers={"Range": "bytes=100-199"})
+    assert r.status_code == 206 and r.content == src.read_bytes()[100:200]
+    assert r.headers["content-type"] == "audio/flac"
+    assert c.get(f"/api/items/{flac['id']}/audio").content == src.read_bytes()
+
+    def streamed(ident: str, codec: str = "pcm_s16le", **params) -> bytes:
+        r = c.get(f"/api/items/{ident}/stream", params=params)
+        assert r.status_code == 200 and r.headers["content-type"] == "audio/flac", r.text
+        out = tmp_path / f"{ident}-{len(params)}.flac"
+        out.write_bytes(r.content)
+        return pcm(out, codec)
+
+    whole = pcm(src)
+    assert streamed(flac["id"]) == whole                          # lossless
+    assert streamed(flac["id"], start=2) == whole[2 * 44100 * 4:]  # starts exactly 2 s in
+    hires = music / "Album" / "flac24.flac"
+    assert streamed(by_name["flac24.flac"]["id"], "pcm_s24le") == pcm(hires, "pcm_s24le")
+    assert len(streamed(by_name["clip.mp4"]["id"])) > 0
+
+    for name, code in (("dsd.dsf", 409), ("album.cue", 409)):
+        for kind in ("audio", "stream"):
+            r = c.get(f"/api/items/{by_name[name]['id']}/{kind}")
+            assert r.status_code == code and r.json()["error"], (name, kind)
+    assert "can't be played yet" in c.get(f"/api/items/{by_name['dsd.dsf']['id']}/audio").json()["error"]
+    assert c.get(f"/api/items/{flac['id']}/stream", params={"start": "soon"}).status_code == 400
+    assert c.get("/api/items/nope/audio").status_code == 404
+    (music / "Album" / "mp3.mp3").unlink()
+    r = c.get(f"/api/items/{by_name['mp3.mp3']['id']}/audio")
+    assert r.status_code == 404 and "isn't there any more" in r.json()["error"]
+
+
+def test_stream_stops_ffmpeg_when_the_browser_goes_away(server, music, monkeypatch):
+    import subprocess
+
+    import uvicorn
+    app, lib, jobs = server
+    started: list[subprocess.Popen] = []
+    real_popen = subprocess.Popen
+
+    def popen(*a, **k):
+        p = real_popen(*a, **k)
+        started.append(p)
+        return p
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    lib.add([str(music / "Live" / "album.wav")])
+    wait_loaded(lib, 1)
+    ident = lib.items()[0].extra["id"]
+    sock = bind("127.0.0.1", 0)
+    srv = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off", timeout_graceful_shutdown=1))
+    th = threading.Thread(target=srv.run, kwargs={"sockets": [sock]}, daemon=True)
+    th.start()
+    while not srv.started:
+        time.sleep(0.02)
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{sock.getsockname()[1]}", timeout=30) as c:
+            with c.stream("GET", f"/api/items/{ident}/stream") as resp:
+                assert resp.status_code == 200
+                assert next(resp.iter_bytes()).startswith(b"fLaC")
+        ffmpeg = [p for p in started if "flac" in p.args]
+        assert len(ffmpeg) == 1
+        end = time.monotonic() + 10
+        while ffmpeg[0].poll() is None and time.monotonic() < end:
+            time.sleep(0.05)
+        assert ffmpeg[0].poll() is not None, "FFmpeg kept running after the browser left"
+    finally:
+        srv.should_exit = True
+        th.join(5)

@@ -24,6 +24,7 @@ pyinstaller --noconfirm --windowed --name Tonearm \
   --osx-bundle-identifier org.tonearm.app \
   --collect-submodules tonearm \
   --collect-data tonearm \
+  --hidden-import sounddevice \
   scripts/launch_desktop.py
 
 echo

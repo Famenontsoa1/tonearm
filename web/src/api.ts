@@ -1,5 +1,5 @@
 import { demoJob, demoLibrary } from "./demo";
-import type { Album, JobState, Level, Library, Quality, Suggestion, Track } from "./types";
+import type { Album, JobState, Level, Library, PlayInfo, Quality, Suggestion, Track } from "./types";
 
 export interface LoadResult {
   library: Library;
@@ -14,7 +14,7 @@ interface RawItem {
   id: string; name: string; kind: "audio" | "video" | "cue"; order: number;
   title: string; artist: string; track: number | null; disc: number | null;
   quality_short: string; quality_kind: string; duration: number | null; size: number | null;
-  track_gain: number | null; status: string; level: string; issue: string | null;
+  track_gain: number | null; status: string; level: string; issue: string | null; play?: PlayInfo;
 }
 interface RawAlbum {
   id: string; title: string; artist: string; kind: "audio" | "video"; year: string; order: number;
@@ -33,7 +33,7 @@ function toTrack(it: RawItem, multiDisc: boolean): Track {
   return {
     id: it.id, number: n, title: it.title, artist: it.artist || it.name, quality: it.quality_short ?? "",
     hires: it.quality_kind === "hires", gainDb: it.track_gain, duration: it.duration ?? 0,
-    status: it.status ?? "", level: (it.level ?? "") as Level, attention: !!it.issue,
+    status: it.status ?? "", level: (it.level ?? "") as Level, attention: !!it.issue, play: it.play,
   };
 }
 

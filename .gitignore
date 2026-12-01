@@ -11,3 +11,5 @@ node_modules/
 web/dist/
 .coverage
 *.log
+.python-version
+.vscode/settings.json

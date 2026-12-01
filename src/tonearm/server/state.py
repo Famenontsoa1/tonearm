@@ -245,7 +245,7 @@ class Library:
             if it.duration else "", "size": it.size, "taggable": it.taggable, "has_video": it.has_video,
             "tracks": it.tracks, "track_gain": track_gain_db(it),
             "status": it.status, "level": it.level, "detail": it.detail,
-            "checks": it.checks, "issue": item_issue(it),
+            "checks": it.checks, "issue": item_issue(it), "play": play_info(it),
         }
 
     def album_json(self, a: Album) -> dict:
@@ -281,6 +281,39 @@ class Library:
                              "items": [i.extra.get("id") for i in s.items]}
                             for s in suggestions(albums, items)],
         }
+
+
+# What browsers may play as it is, by extension and codec (the browser itself has the last word: canPlayType).
+_MIME = {".flac": "audio/flac", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".aif": "audio/aiff",
+         ".aiff": "audio/aiff", ".oga": "audio/ogg", ".ogg": "audio/ogg", ".opus": "audio/ogg; codecs=\"opus\"",
+         ".m4a": "audio/mp4", ".m4b": "audio/mp4", ".mp4": "audio/mp4", ".aac": "audio/aac"}
+_CODEC_MIME = {("audio/ogg", "vorbis"): 'audio/ogg; codecs="vorbis"', ("audio/ogg", "opus"): 'audio/ogg; codecs="opus"',
+               ("audio/ogg", "flac"): 'audio/ogg; codecs="flac"', ("audio/mp4", "aac"): 'audio/mp4; codecs="mp4a.40.2"',
+               ("audio/mp4", "alac"): 'audio/mp4; codecs="alac"'}
+
+
+def play_info(it: FileItem) -> dict:
+    """How the browser can play this file: as it is (`mime`, for canPlayType), or as FLAC made on the fly
+    (`stream` says what that does to the sound); or why it can't be played yet."""
+    from ..playback import item_unplayable
+    why = item_unplayable(it) if it.loaded or it.kind == "cue" else None
+    mime = None
+    codec = (it.qi.codec if it.qi else "") or ""
+    if it.kind == "audio":
+        mime = _MIME.get(it.path.suffix.lower())
+        mime = _CODEC_MIME.get((mime, codec), mime)
+        if mime == "audio/mp4" and codec not in ("aac", "alac"):
+            mime = None
+    # What FFmpeg's FLAC (16 or 24 bits) keeps: everything from lossless sources up to 24 bits.
+    if it.qi is not None and it.qi.lossless and (it.qi.bits or 0) > 24:
+        stream = (f"Tonearm sends it as 24-bit FLAC, made as it plays. FLAC can't hold {it.qi.bits} bits, "
+                  "so the lowest bits are dropped on the way")
+    elif it.qi is not None and it.qi.lossless:
+        stream = "Tonearm sends it as FLAC, made as it plays. FLAC is lossless: the sound doesn't change"
+    else:
+        stream = "Tonearm decodes it and sends the sound as 24-bit FLAC, made as it plays"
+    return {"mime": mime, "unplayable": why[0] if why else None, "why": why[1] if why else None,
+            "stream": stream}
 
 
 def release_type(a: Album) -> str:

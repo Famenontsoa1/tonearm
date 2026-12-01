@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -1350,6 +1351,29 @@ class SettingsSheet(Overlay):
         o.setRowStretch(8, 1)
         o.setColumnStretch(1, 1)
         tabs.addTab(online, "Online lookup")
+
+        play = QWidget()
+        pg = QGridLayout(play)
+        pg.setContentsMargins(0, 16, 0, 0)
+        pg.setHorizontalSpacing(18)
+        pg.setVerticalSpacing(10)
+        self.device = QComboBox()
+        self.device.setMinimumWidth(320)
+        refresh = button("Look again")
+        refresh.clicked.connect(main.playback.refresh_devices)
+        self.bitperfect = Switch("Bit-perfect playback", s.play_bitperfect)
+        pg.addWidget(field_label("Sound output"), 0, 0)
+        pg.addLayout(hbox(self.device, refresh, None, spacing=10), 0, 1)
+        self.device_note = label("", "small", wrap=True)
+        pg.addWidget(self.device_note, 1, 1)
+        pg.addWidget(self.bitperfect, 2, 1)
+        pg.addWidget(label(BITPERFECT_WORDS, "small", wrap=True), 3, 1)
+        pg.setRowStretch(4, 1)
+        pg.setColumnStretch(1, 1)
+        tabs.addTab(play, "Playback")
+        main.playback.devices_changed.connect(self._fill_devices)
+        self._fill_devices()
+        main.playback.player.request_devices()
         tabs.setCurrentIndex(start_tab)
         tabs.setMinimumHeight(380)
         self.body.addWidget(tabs, 1)
@@ -1360,6 +1384,24 @@ class SettingsSheet(Overlay):
         self.footer(None, [cancel, save])
         self._accent0 = s.accent
         self._refresh_found()
+
+    def _fill_devices(self) -> None:
+        pb = self.main.playback
+        want = self.device.currentData() if self.device.count() else self.settings.play_device
+        self.device.blockSignals(True)
+        self.device.clear()
+        default = next((d["name"] for d in pb.devices if d.get("default")), "")
+        self.device.addItem(f"System default ({default})" if default else "System default", "")
+        for d in pb.devices:
+            self.device.addItem(d["name"] + ("" if d.get("hardware", True) else " (through the system mixer)"),
+                                d["id"])
+        if want and self.device.findData(want) < 0:
+            self.device.addItem(f"{want.split(': ', 1)[-1]} (not connected)", want)
+        self.device.setCurrentIndex(max(0, self.device.findData(want)))
+        self.device.blockSignals(False)
+        note = pb.devices_error or ("" if pb.devices else "Looking for outputs…")
+        self.device_note.setText(note)
+        self.device_note.setVisible(bool(note))
 
     def _pick(self, edit: QLineEdit, name: str) -> None:
         fn, _ = QFileDialog.getOpenFileName(self.main, f"Locate {name}", "/opt/homebrew/bin")
@@ -1389,6 +1431,11 @@ class SettingsSheet(Overlay):
         s.mb_contact = self.contact.text().strip()
         s.cover_size = self.cover.value()
         s.apply_tool_paths()
+        pb = self.main.playback
+        if (self.device.currentData() or "") != s.play_device:
+            pb.set_device(self.device.currentData() or "")
+        if self.bitperfect.isChecked() != bool(s.play_bitperfect):
+            pb.set_bitperfect(self.bitperfect.isChecked())
         s.save()
         super().accept()
 
@@ -1397,6 +1444,16 @@ class SettingsSheet(Overlay):
         if self.settings.accent != self._accent0 or self.accent.value() != self._accent0:
             self.main.apply_accent(self._accent0)
         super().reject()
+
+
+BITPERFECT_WORDS = {
+    "darwin": "Tonearm takes the device for itself (other apps go quiet while it plays), switches it to each file's "
+              "sample rate and sends the samples untouched. The volume is then up to your DAC or amplifier.",
+    "win32": "Tonearm takes the device for itself in WASAPI exclusive mode (other apps go quiet while it plays), at "
+             "each file's sample rate, and sends the samples untouched. The volume is then up to your DAC or "
+             "amplifier.",
+}.get(sys.platform, "Tonearm plays straight to the hardware device (pick one with hw: in its name), at each file's "
+                    "sample rate, and sends the samples untouched. The volume is then up to your DAC or amplifier.")
 
 
 # =========================================================================== log
