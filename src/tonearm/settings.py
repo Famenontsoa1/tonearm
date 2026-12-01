@@ -61,6 +61,11 @@ class Settings:
     library: list = field(default_factory=list)        # folders and files added by the user
     library_excluded: list = field(default_factory=list)   # files removed from inside those folders
     recent_albums: list = field(default_factory=list)
+    play_device: str = ""                  # an output's id ("Core Audio: Topping E30"); "" for the system's default
+    play_bitperfect: bool = False
+    play_volume: float = 0.8
+    play_repeat: str = "off"               # off | all | one
+    play_shuffle: bool = False
 
     @classmethod
     def path(cls) -> Path:

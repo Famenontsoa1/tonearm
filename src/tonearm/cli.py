@@ -12,6 +12,7 @@ Examples
     tonearm rename ~/Music/Album --dest ~/Library --dry-run
     tonearm loudness ~/Music/Album
     tonearm check ~/Downloads/suspicious.flac
+    tonearm play ~/Music/Album --bit-perfect
     tonearm web
 """
 
@@ -408,6 +409,101 @@ def cmd_loudness(args, s: Settings) -> int:
     return rc
 
 
+def cmd_devices(args, s: Settings) -> int:
+    from .playback.outputs import PlaybackUnavailable, list_devices
+    try:
+        devices = list_devices()
+    except PlaybackUnavailable as e:
+        _p(f"Error: {e}")
+        return 3
+    if not devices:
+        _p("No sound outputs found.")
+        return 1
+    for i, d in enumerate(devices, 1):
+        notes = [f"{d.channels} channels"] + ([f"now at {d.rate / 1000:g} kHz"] if d.rate else [])
+        if d.default:
+            notes.append("system default")
+        if d.id == s.play_device:
+            notes.append("picked in Tonearm")
+        if not d.hardware:
+            notes.append("goes through the system mixer, so not for bit-perfect playback")
+        _p(f"{i:>2}. {d.name} ({', '.join(notes)})")
+        _p(f"    id: {d.id}")
+    return 0
+
+
+def cmd_play(args, s: Settings) -> int:
+    import threading
+
+    from .playback import Track
+    from .playback.client import Player
+
+    files = _files(args)
+    device = s.play_device if args.device is None else args.device
+    if device.isdigit():
+        from .playback.outputs import list_devices
+        devices = list_devices()
+        k = int(device)
+        if not 1 <= k <= len(devices):
+            _p(f"Error: there is no output number {k}. See: tonearm devices")
+            return 2
+        device = devices[k - 1].id
+    bitperfect = s.play_bitperfect if args.bit_perfect is None else args.bit_perfect
+    volume = s.play_volume if args.volume is None else max(0, min(100, args.volume)) / 100
+    tracks = [Track(uid=str(i), path=str(f), title=f.name) for i, f in enumerate(files)]
+    done = threading.Event()
+    playing = {"index": 0, "failed": 0}
+    shown_output: list[dict] = []
+
+    def after(i: int) -> Track | None:
+        return tracks[i + 1] if i + 1 < len(tracks) else None
+
+    def on_event(e: dict) -> None:
+        kind = e.get("type")
+        if kind == "output":
+            what = {k: e.get(k) for k in ("title", "detail", "notes")}
+            if not shown_output or shown_output[-1] != what:
+                shown_output.append(what)
+                _p(f"  {e['title']}: {e['detail']}")
+                for n in e.get("notes") or []:
+                    _p(f"    {n}")
+        elif kind == "track":
+            i = int(e["track"])
+            playing["index"] = i
+            _p(f"[{i + 1}/{len(tracks)}] {Path(tracks[i].path).name}  ({e.get('source') or ''})")
+            player.set_next(after(i))
+        elif kind == "verified":
+            _p(f"  {'Verified' if e.get('ok') else 'Not verified'}: {e['message']}")
+        elif kind == "warning":
+            _p(f"  Note: {e['message']}")
+        elif kind == "error":
+            _p(f"  Error: {e['message']}")
+            playing["failed"] += 1
+            if e.get("kind") in ("cantplay", "decode") and e.get("track") is not None:
+                nxt = after(int(e["track"]))
+                if nxt is not None:
+                    player.play(nxt, next=after(int(nxt.uid)))
+                    return
+            done.set()
+        elif kind == "ended":
+            done.set()
+
+    player = Player(on_event)
+    player.configure(device=device, bitperfect=bitperfect, volume=volume, ffmpeg=s.ffmpeg_path or None,
+                     ffprobe=s.ffprobe_path or None)
+    start = max(0.0, args.start or 0.0)
+    player.play(tracks[0], next=after(0), start=start)
+    try:
+        while not done.wait(0.5):
+            pass
+    except KeyboardInterrupt:
+        _p("Stopped.")
+        return 130
+    finally:
+        player.close()
+    return 0 if playing["failed"] == 0 else 1
+
+
 def cmd_web(args, s: Settings) -> int:
     from .server import DEFAULT_PORT, MissingWebPackages, run
     try:
@@ -523,6 +619,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", action="store_true", help="measure only")
     sp.add_argument("--clear", action="store_true", help="remove ReplayGain tags")
     sp.add_argument("-j", "--jobs", type=int)
+
+    sp = add("play", cmd_play, "play files in order (Ctrl+C stops)")
+    sp.add_argument("--bit-perfect", dest="bit_perfect", action="store_true", default=None,
+                    help="send the samples untouched: the device switches to each file's sample rate and the "
+                         "volume is left to your DAC or amplifier")
+    sp.add_argument("--shared", dest="bit_perfect", action="store_false",
+                    help="play like any app, mixed with other sounds (the default)")
+    sp.add_argument("--device", help="an output's number or id from `tonearm devices` (default: the one picked in "
+                                     "the app, or the system's)")
+    sp.add_argument("--volume", type=float, help="0 to 100 (shared mode only)")
+    sp.add_argument("--start", type=float, help="start this many seconds into the first file")
+    add("devices", cmd_devices, "list the sound outputs Tonearm can play on", paths=False)
 
     sp = add("web", cmd_web, "start the web version on this computer and open it in the browser", paths=False)
     sp.add_argument("--host", default="127.0.0.1", help="address to listen on (default: 127.0.0.1, this computer "
