@@ -2,8 +2,10 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { bandFromImage, placeholderBand } from "../art";
 import { Cover } from "../components/Cover";
 import { Icon } from "../components/Icon";
+import { useDismiss } from "../components/PlayerBar";
 import { db, duration } from "../format";
-import type { Album } from "../types";
+import { player, usePlayer, type Item } from "../player";
+import type { Album, Track } from "../types";
 
 /** Bricolage 74 px, shrinking to fit one line, never under 34 px. */
 function FitTitle({ text }: { text: string }) {
@@ -37,12 +39,66 @@ function useBand(album: Album): string {
   return band;
 }
 
+/** Play next and Add to queue, for the album or the selected track. */
+function MoreMenu({ items, label }: { items: Item[]; label: string }) {
+  const [open, setOpen] = useState(false);
+  const ref = useDismiss(open, () => setOpen(false));
+  const pick = (fn: () => void) => () => { setOpen(false); fn(); };
+  return (
+    <div className="sort" ref={ref}>
+      <button className="icon-btn" aria-label="More actions" title="More actions" aria-haspopup="menu" aria-expanded={open}
+        onClick={() => setOpen(!open)}>
+        <Icon name="dots" size={20} />
+      </button>
+      {open && (
+        <div className="menu left" role="menu" aria-label={label}>
+          <button role="menuitem" onClick={pick(() => player.playNext(items))}>Play {label} next</button>
+          <button role="menuitem" onClick={pick(() => player.add(items))}>Add {label} to the queue</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The "#" cell: the track number, or what's playing; a play button on hover. */
+function NumberCell({ track, now, playing, onPlay }: { track: Track; now: boolean; playing: boolean; onPlay: () => void }) {
+  const no = track.play?.unplayable;
+  const label = now ? (playing ? "Pause" : "Play") : no ? no : `Play ${track.title}`;
+  return (
+    <span className="num-wrap">
+      {now ? <span className="now-icon"><Icon name={playing ? "playing" : "pause"} size={16} stroke={2.2} /></span>
+        : <span className="n">{track.number}</span>}
+      <button className="rowplay" aria-label={label} title={no ? `${no}. ${track.play?.why ?? ""}` : label}
+        aria-disabled={!!no || undefined} tabIndex={-1}
+        onClick={(e) => { e.stopPropagation(); onPlay(); }}>
+        <Icon name={now && playing ? "pause" : "play"} size={14} />
+      </button>
+    </span>
+  );
+}
+
 export function AlbumPage({ album, onBack }: { album: Album; onBack: () => void }) {
   const band = useBand(album);
   const [selected, setSelected] = useState<string | null>(null);
   useEffect(() => setSelected(null), [album.id]);
+  const p = usePlayer();
   const kicker = [album.releaseType, album.year].filter(Boolean).join(", ");
   const audio = album.kind === "audio";
+  const items: Item[] = album.tracks.map((track) => ({ track, album }));
+  const cur = p.current;
+  const albumPlaying = cur?.album.id === album.id && album.tracks.some((t) => t.id === cur.track.id);
+  const mine = albumPlaying && p.playing;
+  const selectedTrack = album.tracks.find((t) => t.id === selected);
+  const playAlbum = () => {
+    if (albumPlaying && p.state !== "stopped") player.toggle();
+    else player.play(items, selectedTrack);
+  };
+  const playTrack = (t: Track) => {
+    if (cur?.track.id === t.id && cur.album.id === album.id && p.state !== "stopped") player.toggle();
+    else player.play(items, t);
+  };
+  const scope = selectedTrack ? "this track" : "this album";
+  const scopeItems = selectedTrack ? items.filter((x) => x.track === selectedTrack) : items;
 
   return (
     <div>
@@ -63,13 +119,20 @@ export function AlbumPage({ album, onBack }: { album: Album; onBack: () => void 
       </header>
 
       <div className="actions">
-        <button className="round-action" aria-label="Convert this album" title="Convert this album">
-          <Icon name="convert" size={26} stroke={2.4} />
+        <button className="round-action" aria-label={mine ? "Pause" : "Play this album"} title={mine ? "Pause" : "Play this album"}
+          onClick={playAlbum}>
+          <Icon name={mine ? "pause" : "play"} size={24} />
+        </button>
+        <button className="round-action outline" aria-label="Convert this album" title="Convert this album">
+          <Icon name="convert" size={24} stroke={2.2} />
         </button>
         <button className="btn"><Icon name="tag" size={16} />Edit album details</button>
         {audio && <button className="btn"><Icon name="bars" size={16} />Check quality</button>}
-        {audio && <button className="btn"><Icon name="gauge" size={16} />Measure loudness</button>}
-        <button className="icon-btn" aria-label="More actions" title="More actions"><Icon name="dots" size={20} /></button>
+        {/* The last button and the menu wrap together, so the menu is never alone on a line. */}
+        <span className="keep">
+          {audio && <button className="btn"><Icon name="gauge" size={16} />Measure loudness</button>}
+          <MoreMenu items={scopeItems} label={scope} />
+        </span>
       </div>
 
       {album.splitText && (
@@ -94,11 +157,17 @@ export function AlbumPage({ album, onBack }: { album: Album; onBack: () => void 
             </tr>
           </thead>
           <tbody>
-            {album.tracks.map((t) => (
-              <tr key={t.id} className={t.level === "busy" ? "busy" : ""} aria-selected={selected === t.id}
-                tabIndex={0} onClick={() => setSelected(t.id)}
-                onKeyDown={(e) => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); setSelected(t.id); } }}>
-                <td className="num">{t.number}</td>
+            {album.tracks.map((t) => {
+              const now = albumPlaying && cur?.track.id === t.id;
+              return (
+              <tr key={t.id} className={[t.level === "busy" ? "busy" : "", now ? "now" : ""].filter(Boolean).join(" ")}
+                aria-selected={selected === t.id} aria-current={now ? "true" : undefined}
+                tabIndex={0} onClick={() => setSelected(t.id)} onDoubleClick={() => playTrack(t)}
+                onKeyDown={(e) => {
+                  if (e.key === " ") { e.preventDefault(); setSelected(t.id); }
+                  else if (e.key === "Enter") { e.preventDefault(); setSelected(t.id); playTrack(t); }
+                }}>
+                <td className="num"><NumberCell track={t} now={now} playing={p.playing} onPlay={() => playTrack(t)} /></td>
                 <td>
                   <div className="tt ellipsis">{t.title}</div>
                   <div className="ta ellipsis">{t.artist}</div>
@@ -114,7 +183,8 @@ export function AlbumPage({ album, onBack }: { album: Album; onBack: () => void 
                   )}
                 </td>
               </tr>
-            ))}
+              );
+            })}
           </tbody>
         </table>
       </div>

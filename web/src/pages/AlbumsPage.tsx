@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Cover } from "../components/Cover";
 import { Icon } from "../components/Icon";
 import { count, size } from "../format";
+import { player } from "../player";
 import type { Album, Library, Suggestion } from "../types";
 
 const FILTERS = [
@@ -95,9 +96,9 @@ function AlbumCard({ album, onOpen }: { album: Album; onOpen: () => void }) {
       <div className="cover-wrap">
         <Cover album={album} />
         {needsAttention(album) && <span className="dot" title="Needs attention" />}
-        <button className="quick" aria-label={`Convert ${album.title}`} title="Convert this album"
-          onClick={(e) => e.stopPropagation()}>
-          <Icon name="convert" size={20} stroke={2.4} />
+        <button className="quick" aria-label={`Play ${album.title}`} title="Play this album"
+          onClick={(e) => { e.stopPropagation(); player.play(album.tracks.map((track) => ({ track, album }))); }}>
+          <Icon name="play" size={20} />
         </button>
       </div>
       {/* The title is the card's link, so keyboard users can open albums too. */}
