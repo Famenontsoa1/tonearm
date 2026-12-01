@@ -38,6 +38,31 @@ PATHS = {
     "panel": '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>',
     "export": '<path d="M12 3v12M7 8l5-5 5 5"/><path d="M5 14v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"/>',
     "wave": '<path d="M3 12h2l2-6 3 12 3-9 2 5 2-2h4"/>',
+    # playback
+    "play": '<path d="M8 5.6v12.8a1 1 0 0 0 1.53.85l10.2-6.4a1 1 0 0 0 0-1.7L9.53 4.75A1 1 0 0 0 8 5.6z" '
+            'fill="{c}" stroke="{c}" stroke-width="1"/>',
+    "pause": '<rect x="6.5" y="5" width="3.8" height="14" rx="1.2" fill="{c}" stroke="none"/>'
+             '<rect x="13.7" y="5" width="3.8" height="14" rx="1.2" fill="{c}" stroke="none"/>',
+    "next": '<path d="M5.5 6.3v11.4a.9.9 0 0 0 1.4.75l8.3-5.7a.9.9 0 0 0 0-1.5L6.9 5.55a.9.9 0 0 0-1.4.75z" '
+            'fill="{c}" stroke="none"/><path d="M18.5 5.5v13"/>',
+    "prev": '<path d="M18.5 6.3v11.4a.9.9 0 0 1-1.4.75l-8.3-5.7a.9.9 0 0 1 0-1.5l8.3-5.7a.9.9 0 0 1 1.4.75z" '
+            'fill="{c}" stroke="none"/><path d="M5.5 5.5v13"/>',
+    "shuffle": '<path d="M3 7h3.5c4.5 0 6.5 10 11 10H21M3 17h3.5c1.7 0 3-1.4 4-3.2M13.5 10.2c1-1.8 2.3-3.2 4-3.2H21"/>'
+               '<path d="M18.5 4.5L21 7l-2.5 2.5M18.5 14.5L21 17l-2.5 2.5"/>',
+    "repeat": '<path d="M4 11.5V10a3.5 3.5 0 0 1 3.5-3.5H20"/><path d="M17 3.5l3 3-3 3"/>'
+              '<path d="M20 12.5V14a3.5 3.5 0 0 1-3.5 3.5H4"/><path d="M7 20.5l-3-3 3-3"/>',
+    "repeat1": '<path d="M4 11.5V10a3.5 3.5 0 0 1 3.5-3.5H20"/><path d="M17 3.5l3 3-3 3"/>'
+               '<path d="M20 12.5V14a3.5 3.5 0 0 1-3.5 3.5H4"/><path d="M7 20.5l-3-3 3-3"/>'
+               '<path d="M11 10.6l1.6-1.1v5" stroke-width="1.6"/>',
+    "volume": '<path d="M4 9.5v5h3.4l4.6 4V5.5l-4.6 4z" fill="{c}" stroke="{c}" stroke-width="1"/>'
+              '<path d="M15.5 9a4.2 4.2 0 0 1 0 6M18.2 6.3a8 8 0 0 1 0 11.4"/>',
+    "mute": '<path d="M4 9.5v5h3.4l4.6 4V5.5l-4.6 4z" fill="{c}" stroke="{c}" stroke-width="1"/>'
+            '<path d="M16 10l4.5 4.5M20.5 10L16 14.5"/>',
+    "queue": '<path d="M4 6h13M4 11h13M4 16h6"/><path d="M14 14.2v6.1a.6.6 0 0 0 .9.5l4.7-3a.6.6 0 0 0 0-1l-4.7-3a.6.6 0 '
+             '0 0-.9.4z" fill="{c}" stroke="none"/>',
+    "speaker": '<rect x="5.5" y="3" width="13" height="18" rx="2.5"/><circle cx="12" cy="14" r="3.4"/>'
+               '<path d="M12 7.2h.01"/>',
+    "playing": '<path d="M5 18v-5M9.5 18V8M14 18v-7M18.5 18V5"/>',
 }
 
 _cache: dict[tuple, QPixmap] = {}

@@ -22,6 +22,13 @@ from .widgets import (ChipLabel, ClickCard, CoverView, ElideLabel, EmptyState, F
 ALBUM_ROLE = Qt.UserRole + 10
 
 
+def add_play_actions(menu: QMenu, main, items) -> None:
+    """Play, Play next and Add to queue for these files."""
+    menu.addAction("Play", lambda: main.playback.play(items))
+    menu.addAction("Play next", lambda: main.playback.play_next(items))
+    menu.addAction("Add to queue", lambda: main.playback.add(items))
+
+
 def _elide(p: QPainter, text: str, width: float) -> str:
     return QFontMetrics(p.font()).elidedText(text, Qt.ElideRight, int(max(0, width)))
 
@@ -172,7 +179,7 @@ class AlbumDelegate(QStyledItemDelegate):
             p.setBrush(col.darker(112) if down else col)
             p.drawEllipse(b)
             p.drawPixmap(QPointF(b.center().x() - 10, b.center().y() - 10).toPoint(),
-                         icons.pixmap("convert", theme.ON_ACCENT, 20, 2.4))
+                         icons.pixmap("play", theme.ON_ACCENT, 20, 2.4))
         # text
         x, w = card.x() + 10, card.width() - 20
         y = cv.bottom() + 8
@@ -205,7 +212,7 @@ class AlbumDelegate(QStyledItemDelegate):
 
 class AlbumGrid(QListView):
     open_album = Signal(object)
-    convert_album = Signal(object)
+    play_album = Signal(object)
     selection_changed = Signal()
     MIN_CARD = 150
 
@@ -294,7 +301,7 @@ class AlbumGrid(QListView):
             a = self.model_.albums[idx.row()]
             self.viewport().update()
             if on_button and self._on_button(pos) is not None:
-                self.convert_album.emit(a)
+                self.play_album.emit(a)
             else:
                 self.open_album.emit(a)
             return
@@ -433,7 +440,7 @@ class LibraryPage(Page):
 
         self.grid = AlbumGrid(main.covers)
         self.grid.open_album.connect(main.open_album)
-        self.grid.convert_album.connect(lambda a: main.open_convert(a.items, album=a))
+        self.grid.play_album.connect(lambda a: main.playback.play(a.items))
         self.grid.selection_changed.connect(main.context_changed)
         self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._grid_menu)
@@ -572,6 +579,8 @@ class LibraryPage(Page):
         what = albums[0].title if len(albums) == 1 else count(len(albums), "album")
         m.addAction(f"Open {albums[0].title}" if len(albums) == 1 else "Open", lambda: self.main.open_album(a))
         m.addSeparator()
+        add_play_actions(m, self.main, items)
+        m.addSeparator()
         m.addAction("Convert…", lambda: self.main.open_convert(items, album=albums[0] if len(albums) == 1 else None))
         m.addAction("Edit details…", lambda: self.main.open_details(items, album=albums[0] if len(albums) == 1 else None))
         m.addAction("Check quality", lambda: self.main.check_quality(items, title=what))
@@ -669,6 +678,7 @@ def track_columns(width: int) -> dict[str, tuple[float, float]]:
 class TrackDelegate(QStyledItemDelegate):
     ROW = 46
     GAP = 2
+    player = None                         # the PlayerController, to mark the track that's playing
 
     def sizeHint(self, option, index):
         return QSize(option.rect.width(), self.ROW + self.GAP)
@@ -702,14 +712,23 @@ class TrackDelegate(QStyledItemDelegate):
         disc = it.tags.disc_int() if it.tags else None
         dt = it.tags.first("disctotal") if it.tags else ""
         num = (f"{disc}-{n}" if disc and dt and dt != "1" else str(n)) if n else ""
-        p.setFont(theme.font(14, 500))
-        p.setPen(QColor(theme.TEXT3))
-        p.drawText(cell("n").adjusted(0, 0, -14, 0), Qt.AlignRight | Qt.AlignVCenter, num)
+        player = self.player
+        now = player is not None and player.current is it
+        nc = cell("n").adjusted(0, 0, -14, 0)
+        if now or hover:
+            name = ("playing" if player.playing else "pause") if now else "play"
+            s = 16
+            p.drawPixmap(QPointF(nc.right() - s, nc.center().y() - s / 2).toPoint(),
+                         icons.pixmap(name, theme.accent() if now else theme.TEXT, s, 2.2))
+        else:
+            p.setFont(theme.font(14, 500))
+            p.setPen(QColor(theme.TEXT3))
+            p.drawText(nc, Qt.AlignRight | Qt.AlignVCenter, num)
 
         c = cell("title")
         busy = it.level == "busy"
         p.setFont(theme.font(14, 700))
-        p.setPen(QColor(theme.accent() if busy else theme.WHITE))
+        p.setPen(QColor(theme.accent() if busy or now else theme.WHITE))
         p.drawText(QRectF(c.x(), y + 4, c.width() - 12, 20), Qt.AlignLeft | Qt.AlignVCenter,
                    _elide(p, it.title, c.width() - 12))
         p.setFont(theme.font(12))
@@ -782,13 +801,16 @@ class TrackHeader(QWidget):
 
 class TrackList(QListView):
     activated_item = Signal(object)
+    play_requested = Signal(object)
     menu_requested = Signal(QPoint)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.model_ = TrackModel(self)
         self.setModel(self.model_)
-        self.setItemDelegate(TrackDelegate(self))
+        self.delegate = TrackDelegate(self)
+        self.setItemDelegate(self.delegate)
+        self._press_play = None
         self.setUniformItemSizes(True)
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -806,9 +828,35 @@ class TrackList(QListView):
         self.model_.set_items(items)
         self.setFixedHeight(max(1, len(items) * (TrackDelegate.ROW + TrackDelegate.GAP)))
 
+    def _on_play_button(self, pos: QPoint):
+        """The row whose play button (in the number column) is under `pos`, if any."""
+        idx = self.indexAt(pos)
+        if not idx.isValid():
+            return None
+        x, w = track_columns(self.viewport().width())["n"]
+        return idx if x <= pos.x() <= x + w else None
+
     def mousePressEvent(self, e):
         self.setProperty("kbd", False)
+        mods = e.modifiers() & (Qt.ControlModifier | Qt.MetaModifier | Qt.ShiftModifier)
+        if e.button() == Qt.LeftButton and not mods:
+            self._press_play = self._on_play_button(e.position().toPoint())
+            if self._press_play is not None:
+                return                     # the play button doesn't change the selection
         super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        idx, self._press_play = self._press_play, None
+        if idx is not None and e.button() == Qt.LeftButton:
+            if self._on_play_button(e.position().toPoint()) == idx:
+                self.play_requested.emit(self.model_.items[idx.row()])
+            return
+        super().mouseReleaseEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if self._on_play_button(e.position().toPoint()) is not None:
+            return                         # a quick second click on play isn't a request for details
+        super().mouseDoubleClickEvent(e)
 
     def keyPressEvent(self, e):
         self.setProperty("kbd", True)
@@ -904,7 +952,9 @@ class AlbumPage(Page):
         act = QHBoxLayout()
         act.setContentsMargins(32, 18, 32, 18)
         act.setSpacing(12)
-        self.btn_convert = RoundAction("convert", "Convert this album")
+        self.btn_play = RoundAction("play", "Play this album")
+        self.btn_play.clicked.connect(self._play)
+        self.btn_convert = RoundAction("convert", "Convert this album", filled=False)
         self.btn_convert.clicked.connect(lambda: main.open_convert(self.context_items_audio(), album=self.album))
         self.btn_edit = button("Edit album details", icon_name="tag")
         self.btn_edit.clicked.connect(lambda: main.open_details(self.context_items_audio(), album=self.album))
@@ -916,7 +966,7 @@ class AlbumPage(Page):
         self.btn_more.clicked.connect(self._more_menu)
         self.btn_panel = IconButton("panel", "Show details panel", 40, 18)
         self.btn_panel.clicked.connect(lambda: main.set_inspector_visible(True))
-        for w in (self.btn_convert, self.btn_edit, self.btn_check, self.btn_loud, self.btn_more):
+        for w in (self.btn_play, self.btn_convert, self.btn_edit, self.btn_check, self.btn_loud, self.btn_more):
             act.addWidget(w)
         act.addStretch(1)
         act.addWidget(self.btn_panel)
@@ -947,7 +997,11 @@ class AlbumPage(Page):
         self.tracks.selectionModel().selectionChanged.connect(lambda *_: main.selection_changed(self))
         self.tracks.selectionModel().currentChanged.connect(self._ensure_visible)
         self.tracks.activated_item.connect(lambda it: main.open_details([it]))
+        self.tracks.play_requested.connect(lambda it: main.playback.play(self.album.items if self.album else [it], it))
         self.tracks.menu_requested.connect(self._track_menu)
+        self.tracks.delegate.player = main.playback
+        main.playback.playing_item.connect(lambda *_: self._playing_changed())
+        main.playback.changed.connect(self._playing_changed)
         tl.addWidget(self.track_head)
         tl.addWidget(self.tracks)
         col.addLayout(tl)
@@ -1008,6 +1062,7 @@ class AlbumPage(Page):
         self.banner.setVisible(album.splittable)
         self.btn_loud.setVisible(album.kind == "audio")
         self.btn_edit.setText("Edit album details" if len(album.items) > 1 else "Edit details")
+        self._playing_changed()
         self.back.setText("Albums")
         QTimer.singleShot(0, self._update_band)
 
@@ -1041,6 +1096,27 @@ class AlbumPage(Page):
         if self.album is not None:
             self.set_album(self.album)
 
+    # -- playing
+    def _album_playing(self) -> bool:
+        cur = self.main.playback.current
+        return self.album is not None and cur is not None and any(i is cur for i in self.album.items)
+
+    def _play(self) -> None:
+        if self.album is None:
+            return
+        pb = self.main.playback
+        if self._album_playing() and pb.state != "stopped":
+            pb.toggle()
+        else:
+            sel = self.tracks.selected()
+            pb.play(self.album.items, sel[0] if len(sel) == 1 else None)
+
+    def _playing_changed(self) -> None:
+        pb = self.main.playback
+        mine = self._album_playing() and pb.playing
+        self.btn_play.set_icon("pause" if mine else "play", "Pause" if mine else "Play this album")
+        self.tracks.viewport().update()
+
     # -- menus
     def _more_menu(self) -> None:
         a = self.album
@@ -1069,6 +1145,13 @@ class AlbumPage(Page):
             self.tracks.select_items([self.tracks.model_.items[idx.row()]])
         items = self.tracks.selected()
         m = QMenu(self)
+        if len(items) == 1 and self.album is not None:
+            m.addAction("Play", lambda: self.main.playback.play(self.album.items, items[0]))
+            m.addAction("Play next", lambda: self.main.playback.play_next(items))
+            m.addAction("Add to queue", lambda: self.main.playback.add(items))
+        else:
+            add_play_actions(m, self.main, items)
+        m.addSeparator()
         m.addAction("Edit tags…", lambda: self.main.open_details(items, album=self.album))
         m.addAction("Convert…", lambda: self.main.open_convert(items, album=self.album))
         m.addAction("Check quality", lambda: self.main.check_quality(items, title=count(len(items), "track")))
@@ -1247,6 +1330,8 @@ class FilesPage(Page):
         m = QMenu(self)
         media = [i for i in items if i.kind != "cue"]
         if media:
+            add_play_actions(m, self.main, media)
+            m.addSeparator()
             m.addAction("Open album", lambda: self.main.reveal_item(media[0]))
             m.addAction("Edit tags…", lambda: self.main.open_details(media))
             m.addAction("Convert…", lambda: self.main.open_convert(media))

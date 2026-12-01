@@ -390,3 +390,94 @@ def test_real_portaudio_into_an_alsa_file(media, copy, tmp_path, bitperfect):
         want = np.frombuffer(pcm(media["flac24"], "pcm_f32le"), dtype=np.float32)[:50000] * np.float32(0.125)
         i = int(np.argmax(np.abs(got) > 0))
         assert np.allclose(got[i:i + len(want)], want, atol=1e-7)
+
+
+# --------------------------------------------------------------------------- the desktop player
+
+
+@pytest.fixture
+def desktop(null_output, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError:
+        pytest.skip("PySide6 not installed")
+    app = QApplication.instance() or QApplication([])
+    from tonearm.desktop import theme
+    from tonearm.desktop.app import MainWindow
+    theme.apply(app, "teal")
+    w = MainWindow()
+    w.show()
+
+    def pump(sec=0.05):
+        end = time.time() + sec
+        while time.time() < end:
+            app.processEvents()
+            time.sleep(0.01)
+
+    def until(cond, limit=20.0):
+        end = time.time() + limit
+        while time.time() < end:
+            pump()
+            if cond():
+                return
+        raise AssertionError("timed out")
+
+    w.pump, w.until = pump, until
+    yield w
+    w.playback.shutdown()
+    w.close()
+    pump(0.2)
+
+
+def test_desktop_plays_an_album_and_lets_go_of_files_it_writes(desktop, media, copy, tmp_path):
+    w = desktop
+    a = copy(media["flac16"], "01 First.flac", folder="Album")
+    b = copy(media["flac24"], "02 Second.flac", folder="Album")
+    dsf = write_dsf(tmp_path / "Album" / "03 Third.dsf")
+    from tonearm.tags import update_tags
+    for i, path in enumerate((a, b), 1):
+        update_tags(path, {"album": "Test Album", "artist": "Tester", "title": f"Track {i}", "tracknumber": str(i)})
+    w.add_paths([str(tmp_path / "Album")])
+    w.until(lambda: len(w.model.items) == 3 and all(i.loaded for i in w.model.items) and w.albums)
+    w.pump(0.5)
+    album = next(al for al in w.albums if any(i.path == a for i in al.items))
+    w.open_album(album)
+    w.album_page.btn_play.click()
+    pb = w.playback
+    assert [e.item.path.name for e in pb.queue.entries] == ["01 First.flac", "02 Second.flac"]
+    dsd_item = next(i for i in w.model.items if i.path == dsf)
+    assert pb.playable([dsd_item, album.items[0]]) == ([album.items[0]], {"DSD can't be played yet": 1})
+    w.until(lambda: pb.state == "playing" and pb.position > 0.3)
+    assert w.player_bar.isVisible() and w.player_bar.title.text() == "Track 1"
+    assert pb.output["title"] == "Shared output"
+    assert w.album_page.btn_play.toolTip() == "Pause"
+
+    # Saving tags on the playing file: the player lets go of it, then carries on where it was.
+    calls = []
+    real = pb.player.release
+    pb.player.release = lambda paths=None, timeout=3.0: calls.append(paths) or real(paths, timeout)
+    before = pb.position
+    item = next(i for i in album.items if i.path == a)
+    w.write_tags([(item, {"title": "Renamed track"})])
+    w.until(lambda: not w.busy and pb.state == "playing")
+    assert calls and str(a) in calls[0]
+    assert pb.position >= before - 0.3
+    from tonearm.tags import read_tags
+    assert read_tags(a).get("title") == "Renamed track"
+
+    # Next, the queue panel, bit-perfect from the menu, pause.
+    pb.next()
+    w.until(lambda: pb.current is not None and pb.current.path == b and pb.state == "playing")
+    w.set_queue_visible(True)
+    assert w.queue_panel.isVisible() and not w.inspector.isVisible()
+    w.act_bitperfect.trigger()
+    w.until(lambda: pb.output and pb.output["title"] == "Bit-perfect")
+    assert not w.player_bar.vol.isEnabled()
+    pb.toggle()
+    w.until(lambda: pb.state == "paused")
+    assert w.settings.play_bitperfect is True
+    pb.clear()
+    w.pump(0.2)
+    assert not w.player_bar.isVisible() and not w.queue_panel.isVisible()
+    assert dsf.exists()
