@@ -87,7 +87,24 @@ or DTS passthrough; those files say they can't be played yet.
 From the command line: `tonearm devices` lists the outputs, `tonearm play ~/Music/Album
 --bit-perfect` plays, `tonearm play disc.iso --bit-perfect --dop` plays an SACD as DoP.
 
-## Install on a Mac
+## Ready-made apps
+
+Packaged builds carry their own FFmpeg, so there is nothing else to install. GitHub Actions makes them
+for macOS (Apple Silicon and Intel, macOS 15 or later), 64-bit Windows 10 and 11, and 64-bit Linux (an
+AppImage); a tagged version gets them on its release page. Each one also holds the command line,
+`tonearm-cli` (the same commands as `tonearm` below).
+
+- **macOS:** open the `.dmg` and drag Tonearm into Applications. Until builds are signed with an Apple
+  Developer ID, the first launch is refused: open **System Settings → Privacy & Security** and choose
+  **Open Anyway**.
+- **Windows:** run the installer. Until builds are signed, SmartScreen warns on first run: choose
+  **More info → Run anyway**.
+- **Linux:** make the AppImage executable (`chmod +x Tonearm-*.AppImage`) and run it;
+  `./Tonearm-*.AppImage cli doctor` runs the command line.
+
+How the builds are made, signed and checked: [packaging/README.md](packaging/README.md).
+
+## Install from source on a Mac
 
 1. Install the audio tools with [Homebrew](https://brew.sh):
    ```bash
@@ -113,8 +130,8 @@ From the command line: `tonearm devices` lists the outputs, `tonearm play ~/Musi
    tonearm doctor         # checks that FFmpeg & co. are found
    ```
 
-To get a double-clickable **Tonearm.app**, run `bash scripts/make_macos_app.sh` on the Mac
-(it uses PyInstaller; the app still uses your Homebrew FFmpeg).
+To get a double-clickable **Tonearm.app** with FFmpeg inside, run `bash scripts/make_macos_app.sh`
+on the Mac. It makes `dist/Tonearm.app` and a `.dmg` (see [packaging/README.md](packaging/README.md)).
 
 Windows and Linux work too: install FFmpeg (`winget install Gyan.FFmpeg` on Windows,
 `sudo apt install ffmpeg libportaudio2` on Debian/Ubuntu, PortAudio being for playback), then the

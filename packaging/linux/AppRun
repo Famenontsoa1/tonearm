@@ -1,0 +1,14 @@
+#!/bin/sh
+# Entry point of the Tonearm AppImage.
+#   Tonearm-….AppImage                  opens the desktop app
+#   Tonearm-….AppImage cli <command>    runs the command line (also when started through a link named tonearm)
+HERE="$(dirname "$(readlink -f "$0")")"
+LIB="$HERE/usr/lib/tonearm"
+if [ "$1" = "cli" ]; then
+    shift
+    exec "$LIB/tonearm-cli" "$@"
+fi
+case "$(basename "${ARGV0:-$0}")" in
+    tonearm|tonearm-cli) exec "$LIB/tonearm-cli" "$@" ;;
+esac
+exec "$LIB/Tonearm" "$@"

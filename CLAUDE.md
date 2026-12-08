@@ -30,6 +30,7 @@ tonearm-desktop                                   # the desktop app
 tonearm --help                                    # the command line
 tonearm devices; tonearm play ~/Music/Album       # sound outputs; play (--bit-perfect)
 python scripts/make_demo_library.py /tmp/demo     # tagged albums + problem files to try things on
+bash scripts/make_macos_app.sh                    # Tonearm.app + .dmg with FFmpeg inside (packaging/README.md)
 ```
 
 GUI tests run offscreen (`QT_QPA_PLATFORM=offscreen` is set by the `qapp` fixture). Tests build
@@ -58,10 +59,13 @@ src/tonearm/
 web/                                      the web version's browser UI (planned)
 docs/architecture.md                      engine / desktop / web split and the web plan
 docs/design.md                            colours, type, components: the web UI must match these
+packaging/                                build.py (desktop app + CLI + FFmpeg for this OS), tonearm.spec,
+                                          smoke_test.py, ffmpeg/build_macos.sh; CI: .github/workflows/package.yml
 tests/  scripts/  assets/
 ```
 
-The engine modules and `library.py` never import Qt or web frameworks. UI code goes through them
+Packaged builds find FFmpeg in their own `bin` folder (`tools.bundled_dirs()`); it must stay a GPL build, never
+`--enable-nonfree`. The engine modules and `library.py` never import Qt or web frameworks. UI code goes through them
 instead of calling FFmpeg itself.
 
 ## Desktop app (src/tonearm/desktop)

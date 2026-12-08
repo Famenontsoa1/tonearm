@@ -1,8 +1,9 @@
 """Finding and running the external tools Tonearm relies on (ffmpeg, ffprobe, fpcalc).
 
 Everything that touches audio data goes through FFmpeg. This module knows where
-to look for the binaries (including Homebrew locations, which GUI apps on macOS
-do not get on their PATH), how to run them with cancellation and progress
+to look for the binaries (a path chosen in Settings, then the copies a packaged
+Tonearm ships with, then PATH and Homebrew locations, which GUI apps on macOS do
+not get on their PATH), how to run them with cancellation and progress
 reporting, and how to turn failures into readable errors.
 """
 
@@ -12,6 +13,7 @@ import collections
 import os
 import shutil
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -31,6 +33,20 @@ if os.name == "nt":
 else:
     # Homebrew on Apple Silicon, Homebrew on Intel / manual installs, MacPorts, system.
     _EXTRA_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"]
+
+
+
+def bundled_dirs() -> list[Path]:
+    """Where a packaged Tonearm keeps the FFmpeg, ffprobe and fpcalc it ships with (none when run from source).
+
+    PyInstaller unpacks data next to the program (`_internal/` on Windows and Linux, `Contents/Frameworks/` in the
+    macOS app); the build puts the tools in a `bin` folder there (see packaging/tonearm.spec)."""
+    if not getattr(sys, "frozen", False):
+        return []
+    base = getattr(sys, "_MEIPASS", None)
+    dirs = [Path(base) / "bin"] if base else []
+    return dirs + [Path(sys.executable).resolve().parent / "bin"]
+
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
@@ -83,10 +99,16 @@ def find_tool(name: str, required: bool = True) -> str | None:
         override = _overrides.get(name)
         if override and Path(override).is_file():
             found = override
+        exe = name + (".exe" if os.name == "nt" else "")
+        if not found:
+            for d in bundled_dirs():
+                candidate = d / exe
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    found = str(candidate)
+                    break
         if not found:
             found = shutil.which(name)
         if not found:
-            exe = name + (".exe" if os.name == "nt" else "")
             for d in _EXTRA_DIRS:
                 candidate = Path(d) / exe
                 if candidate.is_file() and os.access(candidate, os.X_OK):

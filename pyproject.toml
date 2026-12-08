@@ -37,7 +37,8 @@ desktop = ["PySide6-Essentials>=6.6"]
 # The web version (`tonearm web`): a local server the browser talks to.
 web = ["starlette>=0.39", "uvicorn>=0.29"]
 dev = ["pytest>=8", "PySide6-Essentials>=6.6", "Pillow>=10", "starlette>=0.39", "uvicorn>=0.29", "httpx>=0.27"]
-app = ["pyinstaller>=6.3", "PySide6-Essentials>=6.6"]
+# Building the packaged app (packaging/build.py): PyInstaller, Qt, the web version, and Pillow for the icon.
+app = ["pyinstaller>=6.17", "PySide6-Essentials>=6.6", "starlette>=0.39", "uvicorn>=0.29", "Pillow>=10"]
 
 [project.urls]
 Homepage = "https://github.com/Famenontsoa1/tonearm"

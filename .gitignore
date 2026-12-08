@@ -13,3 +13,6 @@ web/dist/
 *.log
 .python-version
 .vscode/settings.json
+
+# Built by `npm run build:server` (packaging/build.py does it)
+src/tonearm/server/static/
