@@ -10,7 +10,6 @@ It talks to the Objective-C runtime with ctypes, so it needs no extra package. E
 from __future__ import annotations
 
 import ctypes
-import ctypes.util
 import sys
 import time
 from ctypes import c_bool, c_char_p, c_double, c_long, c_ulong, c_void_p
@@ -36,7 +35,7 @@ class _Runtime:
     """Just enough of the Objective-C runtime: classes, selectors, typed message sends."""
 
     def __init__(self):
-        self.objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        self.objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
         self.mp = ctypes.cdll.LoadLibrary(_MEDIAPLAYER)
         o = self.objc
         o.objc_getClass.restype, o.objc_getClass.argtypes = c_void_p, [c_char_p]
@@ -102,18 +101,20 @@ def _dispatch(command: str, event) -> int:
 
 
 def available() -> bool:
-    return sys.platform == "darwin"
+    """On a Mac, on a real screen: tests (offscreen) must not take over the media keys of the Mac they run on."""
+    from PySide6.QtGui import QGuiApplication
+    return sys.platform == "darwin" and QGuiApplication.platformName() != "offscreen"
 
 
 class MediaKeys(QObject):
     """Connects a PlayerController to the Mac's media keys and Now Playing."""
 
-    def __init__(self, playback, parent=None):
+    def __init__(self, playback, parent=None, enabled: bool | None = None):
         super().__init__(parent)
         global _current, _runtime
         self.pb = playback
         self.rt = None
-        if not available():
+        if not (available() if enabled is None else enabled and sys.platform == "darwin"):
             return
         try:
             _runtime = _runtime or _Runtime()
