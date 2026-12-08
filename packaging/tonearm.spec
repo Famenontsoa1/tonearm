@@ -116,6 +116,9 @@ if MAC:
             "CFBundleVersion": VERSION,
             "LSApplicationCategoryType": "public.app-category.music",
             "NSHighResolutionCapable": True,
+            # PyInstaller copies `console` from the last program in the folder (tonearm-cli) and would mark the app
+            # background-only: it would run with no Dock icon and never come to the front.
+            "LSBackgroundOnly": False,
             "LSMinimumSystemVersion": oldest_macos(app_analysis.binaries + cli_analysis.binaries),
             "NSHumanReadableCopyright": "Tonearm contributors. GPL-3.0-or-later.",
         },

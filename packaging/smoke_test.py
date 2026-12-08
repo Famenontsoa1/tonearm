@@ -84,6 +84,8 @@ def main() -> int:
 
         check_web(cli, env, built_ui=not args.no_web)
         check_desktop(app, env)
+        if bundle.suffix == ".app":
+            check_mac_launch(bundle, work)
     except Failure as e:
         return fail(str(e))
     print("All checks passed.")
@@ -132,6 +134,31 @@ def check_desktop(app: Path, env: dict) -> None:
                 proc.wait(10)
             except subprocess.TimeoutExpired:
                 proc.kill()
+
+
+def check_mac_launch(bundle: Path, work: Path) -> None:
+    """Open the app the way Finder does: it must become a regular app (Dock icon, comes to the front), which
+    starting its program directly, as check_desktop does, doesn't show."""
+    import plistlib
+    info = plistlib.loads((bundle / "Contents" / "Info.plist").read_bytes())
+    check("app isn't marked background-only", not info.get("LSBackgroundOnly") and not info.get("LSUIElement"),
+          str(info))
+    subprocess.run(["open", "-n", "-g", "--env", f"TONEARM_CONFIG_DIR={work / 'config'}",
+                    "--env", "TONEARM_AUDIO_OUTPUT=null", str(bundle)], check=True)
+    pid, kind, deadline = None, None, time.monotonic() + 30
+    while kind is None and time.monotonic() < deadline:
+        time.sleep(1)
+        listing = subprocess.run(["lsappinfo", "list"], capture_output=True, text=True).stdout
+        for block in re.split(r"\n(?=\s*\d+\) )", listing):
+            if f'bundle path="{bundle}"' in block:
+                m = re.search(r'pid = (\d+).*?type="(\w+)"', block)
+                if m:
+                    pid, kind = int(m.group(1)), m.group(2)
+    try:
+        check("app opened from Finder is a regular app", kind == "Foreground", f"LaunchServices type: {kind}")
+    finally:
+        if pid:
+            subprocess.run(["kill", str(pid)])
 
 
 class Failure(Exception):
