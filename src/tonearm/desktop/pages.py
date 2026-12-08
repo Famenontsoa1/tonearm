@@ -238,7 +238,7 @@ class AlbumGrid(QListView):
         self.setDragEnabled(False)
         self.setAcceptDrops(False)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self._press = None
+        self._press = None               # the card a plain click started on: this view handles that gesture
         self._press_on_button = False
         self.selectionModel().selectionChanged.connect(lambda *_: self.selection_changed.emit())
         covers.ready.connect(lambda *_: self.viewport().update())
@@ -281,32 +281,43 @@ class AlbumGrid(QListView):
     def mousePressEvent(self, e):
         self.setProperty("kbd", False)
         idx = self.indexAt(e.position().toPoint())
-        self._press = idx if idx.isValid() else None
+        self._press = None
+        self._press_on_button = False
         mods = e.modifiers() & (Qt.ControlModifier | Qt.MetaModifier | Qt.ShiftModifier)
         if e.button() == Qt.LeftButton and not mods and idx.isValid():
+            self._press = idx
             self._press_on_button = self._on_button(e.position().toPoint()) is not None
             self.setFocus(Qt.MouseFocusReason)
             self.selectionModel().setCurrentIndex(idx, QItemSelectionModel.NoUpdate)
             self.viewport().update()
             return                       # a plain click opens; it doesn't select
-        self._press_on_button = False
         super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        # Qt never saw a plain press on a card, so letting it see the moves would start a box selection
+        # from a stale corner (the view's top left) that no release ever ends: the box then follows the
+        # pointer and selects albums. Moving during a click on a card does nothing; hover needs no moves.
+        if self._press is not None:
+            if not e.buttons() & Qt.LeftButton:
+                self._press = None
+                self._press_on_button = False
+            return
+        super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):
         pos = e.position().toPoint()
-        idx = self.indexAt(pos)
-        mods = e.modifiers() & (Qt.ControlModifier | Qt.MetaModifier | Qt.ShiftModifier)
-        on_button = self._press_on_button
-        self._press_on_button = False
-        if e.button() == Qt.LeftButton and not mods and self._press is not None and idx == self._press:
-            a = self.model_.albums[idx.row()]
-            self.viewport().update()
+        press, self._press = self._press, None
+        on_button, self._press_on_button = self._press_on_button, False
+        if press is None:
+            super().mouseReleaseEvent(e)
+            return
+        self.viewport().update()
+        if e.button() == Qt.LeftButton and self.indexAt(pos) == press:
+            a = self.model_.albums[press.row()]
             if on_button and self._on_button(pos) is not None:
                 self.play_album.emit(a)
             else:
                 self.open_album.emit(a)
-            return
-        super().mouseReleaseEvent(e)
 
     def keyPressEvent(self, e):
         self.setProperty("kbd", True)
@@ -846,10 +857,17 @@ class TrackList(QListView):
                 return                     # the play button doesn't change the selection
         super().mousePressEvent(e)
 
+    def mouseMoveEvent(self, e):
+        if self._press_play is not None:   # Qt didn't see that press: a drag would select from a stale row
+            if not e.buttons() & Qt.LeftButton:
+                self._press_play = None
+            return
+        super().mouseMoveEvent(e)
+
     def mouseReleaseEvent(self, e):
         idx, self._press_play = self._press_play, None
-        if idx is not None and e.button() == Qt.LeftButton:
-            if self._on_play_button(e.position().toPoint()) == idx:
+        if idx is not None:
+            if e.button() == Qt.LeftButton and self._on_play_button(e.position().toPoint()) == idx:
                 self.play_requested.emit(self.model_.items[idx.row()])
             return
         super().mouseReleaseEvent(e)
