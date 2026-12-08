@@ -17,7 +17,7 @@ PATHS = {
     "tag": '<path d="M3 12V4h8l9 9-8 8z"/><circle cx="7.5" cy="8.5" r="1.5"/>',
     "scissors": '<circle cx="6" cy="7" r="3"/><circle cx="6" cy="17" r="3"/><path d="M8.5 8.5L20 19M8.5 15.5L20 5"/>',
     "pencil": '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
-    "gauge": '<path d="M4 17a8 8 0 0 1 16 0"/><path d="M12 17l4-5"/>',
+    "gauge": '<path d="M5.1 19.8A9 9 0 1 1 18.9 19.8"/><path d="M12 14l4-4.5"/>',
     "bars": '<path d="M4 20V11M9 20V4M14 20v-8M19 20V8"/>',
     "search": '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>',
     "sliders": '<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
