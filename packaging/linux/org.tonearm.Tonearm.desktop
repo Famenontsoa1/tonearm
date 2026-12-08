@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Tonearm
+GenericName=Audio toolbox
+Comment=Convert, tag, split, check and play audio without changing it by accident
+Exec=Tonearm %F
+Icon=tonearm
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=flac;alac;convert;tags;replaygain;bit-perfect;

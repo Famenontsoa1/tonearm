@@ -1,0 +1,7 @@
+# Version limits for the packaged app only (pip install -e ".[app]" -c packaging/constraints.txt). Development
+# installs are unaffected.
+#
+# macOS: each PySide6 release sets the oldest macOS the app can open on (its libraries refuse to load on older
+# systems, whatever the wheel's name says). 6.12 needs macOS 26; 6.10 and 6.11 need macOS 15; 6.9 needs macOS 12.
+PySide6-Essentials<6.12 ; sys_platform == "darwin"
+shiboken6<6.12 ; sys_platform == "darwin"

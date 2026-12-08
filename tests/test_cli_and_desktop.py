@@ -305,3 +305,35 @@ def test_gui_greys_out_formats_ffmpeg_cannot_make(window, media, copy, tmp_path,
     assert not sheet.options["vorbis"].isEnabled() and "libvorbis" in sheet.options["vorbis"].toolTip()
     assert sheet.options["mp3"].isEnabled() and sheet.key == "flac"
     sheet.reject()
+
+
+def test_packaged_app_prefers_its_own_ffmpeg(tmp_path, monkeypatch):
+    """A packaged Tonearm uses the FFmpeg it ships with (in `bin` next to its data), unless Settings names another."""
+    import sys
+
+    from tonearm import tools
+
+    exe = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    shipped = tmp_path / "bin" / exe
+    shipped.parent.mkdir()
+    shipped.write_bytes(b"")
+    shipped.chmod(0o755)
+    chosen = tmp_path / ("chosen-" + exe)
+    chosen.write_bytes(b"")
+    chosen.chmod(0o755)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    monkeypatch.setattr(tools, "_cache", {})
+    monkeypatch.setattr(tools, "_overrides", {})
+    assert tools.find_tool("ffmpeg") == str(shipped)
+    tools.set_tool_path("ffmpeg", str(chosen))
+    assert tools.find_tool("ffmpeg") == str(chosen)
+
+
+def test_command_line_runs_the_audio_engine_when_asked(monkeypatch):
+    """The packaged command line starts its playback process by running itself again with the service flag."""
+    import tonearm.playback.engine as engine
+    from tonearm.playback import AUDIO_SERVICE_FLAG
+
+    monkeypatch.setattr(engine, "main", lambda: 7)
+    assert main([AUDIO_SERVICE_FLAG]) == 7

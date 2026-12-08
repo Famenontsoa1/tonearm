@@ -671,6 +671,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .playback import AUDIO_SERVICE_FLAG
+    if AUDIO_SERVICE_FLAG in (sys.argv[1:] if argv is None else argv):
+        # The packaged command line runs itself again with this flag to get its audio engine (playback/client.py).
+        from .playback.engine import main as audio_engine
+        return audio_engine()
     parser = build_parser()
     args = parser.parse_args(argv)
     s = Settings.load()
