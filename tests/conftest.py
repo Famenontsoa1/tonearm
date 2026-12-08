@@ -45,6 +45,202 @@ def write_dsf(path: Path, seconds: float = 0.5, rate: int = 2822400, channels: i
     return path
 
 
+def write_dsf_payload(path: Path, raw: bytes, channels: int = 2, rate: int = 2822400) -> Path:
+    """A DSF holding `raw` (plain DSD as on an SACD: interleaved, most significant bit first), stored the DSF way:
+    4096-byte blocks per channel, least significant bit first."""
+    import struct
+
+    import numpy as np
+    block = 4096
+    a = np.frombuffer(raw, dtype=np.uint8).reshape(-1, channels)
+    per = len(a)
+    rev = np.array([int(f"{i:08b}"[::-1], 2) for i in range(256)], dtype=np.uint8)
+    blocks = -(-per // block)
+    planes = np.zeros((channels, blocks * block), dtype=np.uint8)
+    planes[:, :per] = rev[a.T]
+    data_bytes = planes.reshape(channels, blocks, block).transpose(1, 0, 2).tobytes()
+    fmt = struct.pack("<4sQIIIIIIQII", b"fmt ", 52, 1, 0, 2 if channels == 2 else 1, channels, rate, 1, per * 8,
+                      block, 0)
+    data = struct.pack("<4sQ", b"data", 12 + len(data_bytes))
+    head = struct.pack("<4sQQQ", b"DSD ", 28, 28 + len(fmt) + len(data) + len(data_bytes), 0)
+    path.write_bytes(head + fmt + data + data_bytes)
+    return path
+
+
+def write_dff(path: Path, raw: bytes, channels: int = 2, rate: int = 2822400) -> Path:
+    """A DSDIFF file holding `raw` uncompressed (interleaved, most significant bit first)."""
+    import struct
+
+    def chunk(cid: bytes, body: bytes) -> bytes:
+        return cid + struct.pack(">Q", len(body)) + body + (b"\0" if len(body) & 1 else b"")
+
+    names = b"SLFTSRGTC   LFE LS  RS  "[:4 * channels]
+    prop = b"SND " + chunk(b"FS  ", struct.pack(">I", rate)) + chunk(b"CHNL", struct.pack(">H", channels) + names) \
+        + chunk(b"CMPR", b"DSD " + bytes([14]) + b"not compressed")
+    body = b"DSD " + chunk(b"FVER", struct.pack(">I", 0x01050000)) + chunk(b"PROP", prop) + chunk(b"DSD ", raw)
+    path.write_bytes(b"FRM8" + struct.pack(">Q", len(body)) + body)
+    return path
+
+
+def dsd_bytes(seconds: float, channels: int = 2) -> bytes:
+    """DSD64 audio, byte-interleaved and most significant bit first, as on an SACD: a tone on each channel (960 Hz,
+    1200 Hz, ...) from a first-order modulator, so it decodes to music-like levels instead of loud noise."""
+    import numpy as np
+    n = int(2822400 * seconds) // 8 * 8
+    out = []
+    for ch in range(channels):
+        period = 2940 - 588 * (ch % 4)              # whole samples a period: 960, 1200, 1600, 2400 Hz
+        x = 0.4 * np.sin(2 * np.pi * np.arange(2 * period) / period)
+        acc, y, bits = 0.0, 0.0, []
+        for v in x:                                 # run two periods, keep the settled second one
+            acc += v - y
+            y = 1.0 if acc >= 0 else -1.0
+            bits.append(1 if acc >= 0 else 0)
+        one = np.array(bits[period:], dtype=np.uint8)
+        out.append(np.packbits(np.tile(one, n // period + 1)[:n]))
+    return np.stack(out, axis=1).tobytes()
+
+
+def write_sacd_iso(path: Path, tracks=(0.5, 0.5), *, dst: bool = False, channels: int = 2,
+                   multichannel: bool = False, title: str = "Test Disc", artist: str = "Test Ensemble",
+                   payload: bytes | None = None) -> Path:
+    """A small SACD disc image: master TOC and text, one area (stereo, or multichannel when asked), track times,
+    text and ISRCs, and audio sectors. Plain DSD frames, or DST frames stored uncompressed (a 0x00 byte, then the
+    plain DSD), which FFmpeg's DST decoder reads like real ones. Returns the path; the audio is `payload`, or
+    dsd_bytes() for the total length."""
+    import struct
+    S = 2048
+    frame_bytes = 4704 * channels
+    counts = [int(round(s * 75)) for s in tracks]
+    total = sum(counts)
+    data = payload if payload is not None else dsd_bytes(total / 75, channels)
+    data = (data + bytes(total * frame_bytes))[:total * frame_bytes]
+    frames = []
+    for k in range(total):
+        raw = data[k * frame_bytes:(k + 1) * frame_bytes]
+        frames.append(b"\x00" + raw if dst else raw)
+
+    def tc(k):
+        return bytes((k // 4500, k // 75 % 60, k % 75))
+
+    # Audio sectors: up to 7 packets and 7 frame infos each.
+    audio_start = 600
+    sectors: list[bytes] = []
+    frame_lsn: list[int] = []
+    pending = [(k, 0) for k in range(total)]            # (frame, bytes of it already written)
+    fi_size = 4 if dst else 3
+    while pending:
+        packets, infos, body = [], [], b""
+        room = S - 1
+        while pending and len(packets) < 7:
+            k, done = pending[0]
+            starts = done == 0
+            need = 2 + (fi_size if starts else 0)
+            if starts and len(infos) >= 7:
+                break
+            if room - need <= 0:
+                break
+            chunk = frames[k][done:done + min(2047, room - need)]
+            if starts:
+                infos.append(tc(k) + (b"\x00" if dst else b""))
+                frame_lsn.append(audio_start + len(sectors))
+            packets.append((starts, len(chunk)))
+            body += chunk
+            room -= need + len(chunk)
+            done += len(chunk)
+            if done >= len(frames[k]):
+                pending.pop(0)
+            else:
+                pending[0] = (k, done)
+        head = bytes([(len(packets) << 5) | (len(infos) << 2) | (1 if dst else 0)])
+        pinfo = b"".join(struct.pack(">H", (0x8000 if st else 0) | (2 << 11) | n) for st, n in packets)
+        sec = head + pinfo + b"".join(infos) + body
+        sectors.append(sec + bytes(S - len(sec)))
+    audio_end = audio_start + len(sectors) - 1
+
+    # Area TOC and its tables.
+    toc_lsn, toc_size = 540, 6
+    starts, at = [], 0
+    for c in counts:
+        starts.append(at)
+        at += c
+    toc = bytearray(S * toc_size)
+    toc[0:8] = b"MULCHTOC" if multichannel else b"TWOCHTOC"
+    toc[8:10] = bytes((1, 20))
+    struct.pack_into(">H", toc, 10, toc_size)
+    struct.pack_into(">I", toc, 16, 0)
+    toc[20] = 4
+    toc[21] = 0 if dst else 2
+    toc[32] = channels
+    toc[33] = 0
+    toc[64:67] = tc(total)
+    toc[68], toc[69] = 0, len(counts)
+    struct.pack_into(">II", toc, 72, audio_start, audio_end)
+    toc[80] = 1
+    toc[88:92] = b"en\x02\x00"
+    trl1 = bytearray(S)
+    trl1[0:8] = b"SACDTRL1"
+    trl2 = bytearray(S)
+    trl2[0:8] = b"SACDTRL2"
+    for i, (s0, c) in enumerate(zip(starts, counts)):
+        first = frame_lsn[s0]
+        last = frame_lsn[s0 + c - 1] if c else first
+        struct.pack_into(">I", trl1, 8 + 4 * i, first)
+        struct.pack_into(">I", trl1, 1028 + 4 * i, last - first + 1)
+        trl2[8 + 4 * i:11 + 4 * i] = tc(s0)
+        trl2[1028 + 4 * i:1031 + 4 * i] = tc(c)
+    igl = bytearray(S)
+    igl[0:8] = b"SACD_IGL"
+    for i in range(len(counts)):
+        igl[8 + 12 * i:20 + 12 * i] = f"XXTON26{i + 1:05d}".encode()
+    ttxt = bytearray(S)
+    ttxt[0:8] = b"SACDTTxt"
+    p = 8 + 2 * 255 + 2
+    for i in range(len(counts)):
+        struct.pack_into(">H", ttxt, 8 + 2 * i, p)
+        entry = bytes((2, 0, 0, 0)) + bytes((1, 0)) + f"Track {i + 1} é".encode("latin-1") + b"\0" + bytes(1)
+        entry += bytes((2, 0)) + f"Soloist {i + 1}".encode("latin-1") + b"\0\0\0"
+        ttxt[p:p + len(entry)] = entry
+        p += len(entry)
+    for i, s in enumerate((trl1, trl2, igl, ttxt), 1):
+        toc[i * S:(i + 1) * S] = s
+
+    # Master TOC and text.
+    mtoc = bytearray(S)
+    mtoc[0:8] = b"SACDMTOC"
+    mtoc[8:10] = bytes((1, 20))
+    struct.pack_into(">HH", mtoc, 16, 1, 1)
+    at = 72 if multichannel else 64
+    struct.pack_into(">II", mtoc, at, toc_lsn, toc_lsn + 20)
+    struct.pack_into(">H", mtoc, 86 if multichannel else 84, toc_size)
+    mtoc[80] = 0
+    mtoc[88:104] = b"TONEARM-0001".ljust(16, b" ")
+    struct.pack_into(">H", mtoc, 120, 2026)
+    mtoc[122], mtoc[123] = 12, 8
+    mtoc[128] = 1
+    mtoc[136:140] = b"en\x02\x00"
+    text = bytearray(S)
+    text[0:8] = b"SACDText"
+    strings = {16: title, 18: artist, 32: title, 34: artist, 36: "Tonearm Records"}
+    p = 64
+    for off, s in strings.items():
+        struct.pack_into(">H", text, off, p)
+        b = s.encode("latin-1") + b"\0"
+        text[p:p + len(b)] = b
+        p += len(b) + (-(len(b)) % 4)
+
+    with open(path, "wb") as f:
+        f.write(bytes(S * 510))
+        f.write(mtoc)
+        f.write(text)
+        f.write(bytes(S * (toc_lsn - 512)))
+        f.write(toc)
+        f.write(bytes(S * (audio_start - toc_lsn - toc_size)))
+        for s in sectors:
+            f.write(s)
+    return path
+
+
 def noise(dur: float, rate: int, color: str = "pink", amp: float = 0.3, seed: int = 1) -> list[str]:
     return ["-f", "lavfi", "-i", f"anoisesrc=d={dur}:c={color}:r={rate}:a={amp}:seed={seed}"]
 

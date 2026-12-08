@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QFrame, QGridLay
                                QStyledItemDelegate, QTableView, QVBoxLayout, QWidget)
 
 from .. import formats
+from ..library import expand_sacd, is_sacd_item
 from . import icons, theme
 from .albums import Album
 from .model import (ITEM_ROLE, FileFilterProxy, FileItem, db, needs_attention, quality_kind, short_quality,
@@ -998,6 +999,7 @@ class AlbumPage(Page):
         self.tracks.selectionModel().currentChanged.connect(self._ensure_visible)
         self.tracks.activated_item.connect(lambda it: main.open_details([it]))
         self.tracks.play_requested.connect(lambda it: main.playback.play(self.album.items if self.album else [it], it))
+        self.rows: list[FileItem] = []           # what the track list shows: the album's files, a disc image's tracks
         self.tracks.menu_requested.connect(self._track_menu)
         self.tracks.delegate.player = main.playback
         main.playback.playing_item.connect(lambda *_: self._playing_changed())
@@ -1048,7 +1050,8 @@ class AlbumPage(Page):
         self.title.setText(album.title)
         self.byline.setText(f"<b style='color:#FFFFFF'>{_esc(album.artist)}</b>, {_esc(album.summary())}")
         self._chips(album)
-        self.tracks.set_items(album.items)
+        self.rows = expand_sacd(album.items)
+        self.tracks.set_items(self.rows)
         if prev:
             self.tracks.select_items(prev)
         if album.splittable:
@@ -1062,6 +1065,9 @@ class AlbumPage(Page):
         self.banner.setVisible(album.splittable)
         self.btn_loud.setVisible(album.kind == "audio")
         self.btn_edit.setText("Edit album details" if len(album.items) > 1 else "Edit details")
+        sacd_only = all(is_sacd_item(i) for i in album.items)
+        for b in (self.btn_convert, self.btn_edit, self.btn_check, self.btn_loud):
+            b.setVisible(not sacd_only and (b is not self.btn_loud or album.kind == "audio"))
         self._playing_changed()
         self.back.setText("Albums")
         QTimer.singleShot(0, self._update_band)
@@ -1099,7 +1105,7 @@ class AlbumPage(Page):
     # -- playing
     def _album_playing(self) -> bool:
         cur = self.main.playback.current
-        return self.album is not None and cur is not None and any(i is cur for i in self.album.items)
+        return self.album is not None and cur is not None and any(i is cur for i in self.rows)
 
     def _play(self) -> None:
         if self.album is None:
