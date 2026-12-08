@@ -133,24 +133,51 @@ def _str_list(data: dict, key: str) -> list[str]:
 
 
 async def flac_stream(it, start: float):
-    """FFmpeg's FLAC output for this file, chunk by chunk; FFmpeg stops when the browser goes away."""
+    """FFmpeg's FLAC output for this file, chunk by chunk; FFmpeg stops when the browser goes away. DSD is converted
+    to 24-bit / 176.4 kHz PCM on the way; an SACD disc image's track is read by Tonearm and piped into FFmpeg."""
     import subprocess
+    import threading
 
     from anyio import CancelScope, to_thread
 
-    from .. import tools
+    from .. import formats, tools
+    from ..playback import dsd
     cmd = [tools.find_tool("ffmpeg"), "-hide_banner", "-nostdin", "-v", "error"]
-    if start > 0:
-        cmd += ["-ss", f"{start:.3f}"]
+    feed = None
+    is_dsd = it.qi is not None and (it.qi.codec == "dsd" or formats.is_dsd(it.qi.codec))
     audio_index = 0
-    if it.has_video or it.kind == "video":
-        from ..probe import probe
-        st = (await to_thread.run_sync(probe, it.path)).primary
-        audio_index = st.audio_index if st is not None else 0
-    cmd += ["-i", str(it.path), "-map", f"0:a:{audio_index}", "-vn", "-sn", "-dn", "-c:a", "flac",
-            "-compression_level", "0", "-f", "flac", "pipe:1"]
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            creationflags=tools._NO_WINDOW)
+    if it.extra.get("sacd_track"):
+        src = await to_thread.run_sync(lambda: dsd.sacd_source(it.path, it.extra["sacd_track"],
+                                                               it.extra.get("sacd_area", "")))
+        args, feed = dsd.ffmpeg_input(src, start)
+        cmd += args
+    else:
+        if start > 0:
+            cmd += ["-ss", f"{start:.3f}"]
+        if it.has_video or it.kind == "video":
+            from ..probe import probe
+            st = (await to_thread.run_sync(probe, it.path)).primary
+            audio_index = st.audio_index if st is not None else 0
+        cmd += ["-i", str(it.path)]
+    cmd += ["-map", f"0:a:{audio_index}", "-vn", "-sn", "-dn"]
+    if is_dsd:
+        cmd += ["-ar", str(dsd.PCM_RATE), "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
+    cmd += ["-c:a", "flac", "-compression_level", "0", "-f", "flac", "pipe:1"]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE if feed is not None else subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=tools._NO_WINDOW)
+    if feed is not None:
+        def pipe_in():
+            try:
+                for chunk in feed:
+                    proc.stdin.write(chunk)
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+        threading.Thread(target=pipe_in, daemon=True, name="tonearm-sacd-stream").start()
     try:
         while True:
             chunk = await to_thread.run_sync(proc.stdout.read1, 65536)
@@ -271,6 +298,9 @@ def create_app(library: Library, jobs: JobManager, *, require_token: bool = Fals
         it, err = _playable(request.path_params["id"])
         if err is not None:
             return err
+        if it.qi is not None and it.qi.codec == "dsd":
+            return _error("Browsers can't play DSD as it is: it comes through the stream (/stream), converted to "
+                          "FLAC as it plays.", 409)
         mime = (play_info(it)["mime"] or "application/octet-stream").split(";")[0]
         return FileResponse(it.path, media_type=mime, headers={"Cache-Control": "no-cache"})
 

@@ -62,6 +62,7 @@ class StreamFormat:
     rate: int
     channels: int
     dtype: str                     # int16 | int24 | int32 | float32
+    dop: bool = False              # DSD over PCM: each sample carries 16 DSD bits under a marker byte
 
     @property
     def frame_bytes(self) -> int:
@@ -74,7 +75,8 @@ class StreamFormat:
         return "pcm_" + f, f
 
     def compatible(self, other: "StreamFormat | None") -> bool:
-        return other is not None and (self.rate, self.channels, self.dtype) == (other.rate, other.channels, other.dtype)
+        return other is not None and ((self.rate, self.channels, self.dtype, self.dop)
+                                      == (other.rate, other.channels, other.dtype, other.dop))
 
 
 @dataclass
@@ -93,10 +95,26 @@ class SourceInfo:
     name: str = ""                 # FLAC, MP3...
     bitrate: int | None = None
     flac_md5: str | None = None    # from the FLAC header, when it has one
+    # DSD (DSF, DFF, SACD): `rate` is then the PCM rate it's played at (or the DoP rate), dsd_rate the DSD rate.
+    dsd_rate: int = 0
+    dst: bool = False              # DST-compressed: only decodes to PCM
+    dop: bool = False              # going out as DoP
+    alt_rates: tuple = ()          # other PCM rates that will do when the device can't take `rate` (bit-perfect)
+
+    @property
+    def dsd(self) -> bool:
+        return bool(self.dsd_rate)
+
+    @property
+    def rates(self) -> tuple:
+        return (self.rate, *self.alt_rates)
 
     @property
     def label(self) -> str:
-        """'FLAC 24-bit / 96 kHz', 'MP3 320 kbps / 44.1 kHz'."""
+        """'FLAC 24-bit / 96 kHz', 'MP3 320 kbps / 44.1 kHz', 'SACD DSD64'."""
+        if self.dsd:
+            from .dsd import dsd_name
+            return " ".join(x for x in (self.name, dsd_name(self.dsd_rate) + (", DST" if self.dst else "")) if x)
         if self.lossless:
             depth = f"{self.bits}-bit{' float' if self.is_float else ''}" if self.bits else ""
             body = " / ".join(x for x in (depth, khz(self.rate)) if x)
@@ -113,7 +131,10 @@ class SourceInfo:
 
 def candidates(info: SourceInfo, bitperfect: bool) -> list[str]:
     """Sample formats to try, best first. In bit-perfect mode only ones that hold every sample exactly: a 16-bit file
-    can go out as 24 or 32 bits (zeros below), never the other way round."""
+    can go out as 24 or 32 bits (zeros below), never the other way round. DoP needs 24 bits (or 32, with zeros
+    below)."""
+    if info.dop:
+        return ["int24", "int32"]
     if not bitperfect:
         return ["float32"]
     if info.exact_ints:
@@ -130,6 +151,12 @@ def candidates(info: SourceInfo, bitperfect: bool) -> list[str]:
 def channel_plan(info: SourceInfo, device_channels: int, bitperfect: bool) -> tuple[int, list[str], str]:
     """(channels to send, FFmpeg filter arguments, note for people)."""
     n = max(1, info.channels or 2)
+    if info.dop:
+        # DoP can't be mixed: every channel goes out as it is (mono as an exact copy on both sides).
+        if n > device_channels:
+            raise CantPlay(f"This recording has {n} channels and the device has {device_channels}, so it can't go "
+                           "out as DoP. Turn DoP off to hear it converted and mixed down.")
+        return (2 if n == 1 and device_channels >= 2 else n), [], ""
     if n == 1 and device_channels >= 2:
         # Mono on both speakers: an exact copy of the one channel (FFmpeg's pan does a pure channel mapping here).
         return 2, ["-af", "pan=stereo|c0=c0|c1=c0"], ""
@@ -305,7 +332,7 @@ def open_stream(device: Device, info: SourceInfo, callback, *, bitperfect: bool,
     rate = info.rate or 44100
     if device.index < 0:                                  # the null output
         dtype = candidates(info, bitperfect)[0]
-        fmt = StreamFormat(rate, channels, dtype)
+        fmt = StreamFormat(rate, channels, dtype, info.dop)
         opts = dict(null_options or {})
         stream = NullStream(fmt, callback, finished, speed=float(opts.get("speed", 1.0)),
                             capture=opts.get("capture"))
@@ -342,7 +369,7 @@ def open_stream(device: Device, info: SourceInfo, callback, *, bitperfect: bool,
     errors = []
     try:
         for dtype in candidates(info, bitperfect):
-            fmt = StreamFormat(rate, channels, dtype)
+            fmt = StreamFormat(rate, channels, dtype, info.dop)
             try:
                 sd.check_output_settings(device=device.index, channels=channels, dtype=dtype, samplerate=rate,
                                          extra_settings=extra)
@@ -365,7 +392,7 @@ def open_stream(device: Device, info: SourceInfo, callback, *, bitperfect: bool,
                 from . import macos
                 d = macos.find_device(device.name)
                 device_rate = (macos.nominal_rate(d) if d is not None else None) or device.rate
-            if bitperfect and dtype != candidates(info, bitperfect)[0]:
+            if bitperfect and dtype != candidates(info, bitperfect)[0] and not info.dop:
                 if info.exact_ints:
                     notes.append(f"Sent as {DTYPE_WORDS[dtype]} (the device doesn't take {info.bits}-bit); every "
                                  "sample is unchanged, with zeros below")
@@ -405,7 +432,11 @@ def describe(info: SourceInfo, opened: Opened, *, bitperfect: bool, volume: floa
     """What happens to the sound, for the player's signal path line and its menu."""
     fmt, dev = opened.fmt, opened.device
     notes = list(opened.notes)
-    if bitperfect:
+    if info.dsd:
+        level, title, detail = _describe_dsd(info, opened, bitperfect, notes)
+        if not bitperfect and volume < 0.999:
+            notes.insert(0, "Volume is turned down in Tonearm")
+    elif bitperfect:
         level = "ok"
         excl = ", exclusive" if opened.exclusive else ""
         if info.exact_ints:
@@ -435,4 +466,43 @@ def describe(info: SourceInfo, opened: Opened, *, bitperfect: bool, volume: floa
     return {"level": level, "title": title, "detail": detail, "notes": notes, "source": info.label,
             "device": dev.name, "device_id": dev.id, "host": dev.host, "rate": fmt.rate,
             "device_rate": opened.device_rate, "format": fmt.dtype, "channels": fmt.channels,
-            "exclusive": opened.exclusive, "bitperfect": bitperfect}
+            "exclusive": opened.exclusive, "bitperfect": bitperfect, "dop": fmt.dop, "dsd": info.dsd}
+
+
+def _describe_dsd(info: SourceInfo, opened: Opened, bitperfect: bool, notes: list[str]) -> tuple[str, str, str]:
+    """(level, title, detail) for DSD, which reaches the device either untouched as DoP or converted to PCM.
+    Adds what else is worth knowing to `notes`."""
+    from .dsd import dsd_name
+    fmt, dev = opened.fmt, opened.device
+    excl = ", exclusive" if opened.exclusive else ""
+    if fmt.dop:
+        if not opened.exclusive:
+            notes.append("Other apps can still play sounds on this device at the same time, which would break DoP")
+        notes.append("Your DAC must understand DoP: one that doesn't plays it as noise. Turn DoP off if you hear hiss")
+        notes.append("Volume is up to your DAC or amplifier")
+        return ("ok", f"DoP, {dsd_name(info.dsd_rate)} untouched",
+                f"{info.label} to {dev.name} as DoP{excl}: the DAC gets the DSD bits as they are")
+    rate = khz(fmt.rate)
+    title = f"DSD to PCM {rate}"                  # short enough for the player bar; the detail says the rest
+    detail = f"{info.label} converted to {DTYPE_WORDS[fmt.dtype]} PCM at {rate} for {dev.name}{excl}"
+    level = "idle"
+    if bitperfect:
+        if fmt.rate != info.rate:
+            level = "warn"
+            notes.append(f"{dev.name} can't take {khz(info.rate)}, so the DSD is converted to {rate} instead")
+        if not opened.exclusive:
+            notes.append("Other apps can still play sounds on this device at the same time, which mixes them in")
+        notes.append("Volume is up to your DAC or amplifier")
+        if not info.dst and not any("DoP" in n for n in notes):
+            notes.append("A DAC that takes DoP can get the DSD untouched: turn on DoP in the output menu")
+    else:
+        dr = opened.device_rate
+        if dr and dr != fmt.rate:
+            level = "warn"
+            title = f"Resampled to {khz(dr)}"
+            detail += f"; {SYSTEM} then converts it to {khz(dr)}"
+        else:
+            detail += ", mixed with other sounds"
+        notes.append("Bit-perfect mode with DoP sends the DSD untouched to a DAC that takes it")
+    notes.append("The level is as converted: SACD's full level is about 6 dB below PCM's")
+    return level, title, detail

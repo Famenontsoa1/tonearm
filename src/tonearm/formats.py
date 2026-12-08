@@ -15,6 +15,7 @@ VIDEO_EXTENSIONS = {
     ".mts", ".vob", ".3gp", ".mpg", ".mpeg", ".ogv",
 }
 CUE_EXTENSIONS = {".cue"}
+SACD_EXTENSIONS = {".iso"}        # only SACD disc images among them (tonearm.sacd.is_sacd says which)
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 MEDIA_EXTENSIONS = AUDIO_EXTENSIONS | VIDEO_EXTENSIONS
 

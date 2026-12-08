@@ -69,8 +69,21 @@ Rule: nothing in the engine imports Qt or a web framework.
 - **Writing to a file that plays**: Windows can't write a file another process has open, so
   before tags, ReplayGain or renames the desktop asks the engine to `release` it (and the device),
   then resumes from the same position with the file's new path.
-- **Not yet**: DSD (as PCM, or DoP) and Dolby/DTS passthrough. `playback.unplayable_reason()` says
-  so in words, and the queue skips those files.
+- **DSD** (DSF, DFF, SACD disc images; `playback/dsd.py`, `sacd.py`): converted to PCM by FFmpeg at
+  176.4 kHz (88.2 or 44.1 kHz when a device in bit-perfect mode can't take it), the level as FFmpeg
+  gives it. FFmpeg can't open SACD images, so `sacd.py` reads their frames and the engine pipes them
+  in: plain DSD as raw bytes, DST frames wrapped in a minimal NUT stream. With DoP turned on
+  (`Settings.play_dop`, off by default) and bit-perfect mode, plain DSD goes out untouched as DoP:
+  Tonearm reads the bits itself, packs 16 per 24-bit sample, and the sound card's callback writes
+  the alternating 0x05/0xFA markers and plays DoP silence (0x69), never zeros. DST discs only
+  decode to PCM, so they are always converted, and the player says why. A device that refuses DoP
+  gets PCM, and the player says that too. An SACD image is one library item (format "SACD",
+  read-only); `library.sacd_tracks()` gives its tracks as items of their own for the queue and the
+  album page (`Track.sacd_track`, `Track.sacd_area`). The stereo area plays unless a disc only has
+  a multichannel one (`tonearm play --area multichannel` picks it). The other tools don't read disc
+  images yet and say so.
+- **Not yet**: Dolby/DTS passthrough. `playback.unplayable_reason()` says so in words, and the
+  queue skips those files.
 - The engine is driven by commands (`play`, `next`, `pause`, `seek`, `config`, `release`…) and
   answers with events (`state`, `position`, `track`, `output`, `verified`, `ended`, `error`).
   `TONEARM_AUDIO_OUTPUT=null` swaps PortAudio for a test output (the tests use it).
@@ -79,7 +92,9 @@ In the browser the browser plays: `GET /api/items/{id}/audio` sends the file as 
 requests, so it can seek) when `canPlayType` says the browser can read it; otherwise
 `GET /api/items/{id}/stream?start=` sends FLAC made by FFmpeg as it plays (seeking asks for a new
 stream). Every item says which (`play` in `/api/library`). Browsers mix and may resample, so the
-web player bar says it isn't bit-perfect and points to the desktop app.
+web player bar says it isn't bit-perfect and points to the desktop app. DSD always comes as FLAC
+(24-bit / 176.4 kHz); an SACD image's tracks are listed as items `"<disc id>:<n>"` (`part_of` the
+disc) and stream through the same disc reader the desktop player uses.
 
 ## The desktop app
 

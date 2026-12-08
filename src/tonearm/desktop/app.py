@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QFileDi
 from .. import APP_NAME, __version__
 from ..formats import CUE_EXTENSIONS, MEDIA_EXTENSIONS
 from ..jobs import Job, Skipped
-from ..library import forget_folder_images
+from ..library import forget_folder_images, is_sacd_item
 from ..scan import expand
 from ..settings import Settings
 from ..tools import INSTALL_HINTS, find_tool
@@ -334,7 +334,8 @@ class MainWindow(QMainWindow):
         page = self.tools[key]
         if items is None:
             items, title = self.target_items(), self.context_title()
-        page.set_scope(items, title or "")
+        verb = {"quality": "check", "extract": "split", "rename": "rename", "loudness": "measure"}.get(key, "work on")
+        page.set_scope(self.without_sacd(items, verb), title or "")
         self.show_page(key)
 
     def open_album(self, album: Album) -> None:
@@ -381,6 +382,14 @@ class MainWindow(QMainWindow):
 
     def selected_items(self) -> list[FileItem]:
         return self.browse.selected_items()
+
+    def without_sacd(self, items: list[FileItem], verb: str) -> list[FileItem]:
+        """These items without SACD disc images and their tracks, which only playback reads for now. Says so when
+        some were left out."""
+        ok = [i for i in items if not is_sacd_item(i)]
+        if len(ok) < len(items):
+            self.notify(f"Tonearm plays SACD disc images, but can't {verb} them yet.", "warn")
+        return ok
 
     def target_items(self, kinds: set[str] | None = None) -> list[FileItem]:
         """What actions apply to: the selection in the current view, or everything shown there."""
@@ -517,7 +526,7 @@ class MainWindow(QMainWindow):
 
         def scan():
             try:
-                found = expand(paths, cue=True)
+                found = expand(paths, cue=True, sacd=True)
             except Exception:
                 found = []
             self.scanned.emit(found, paths if remember else None)
@@ -888,6 +897,10 @@ class MainWindow(QMainWindow):
 
     def open_convert(self, items: list[FileItem], album: Album | None = None):
         items = [i for i in items if i.kind in ("audio", "video")]
+        n = len(items)
+        items = self.without_sacd(items, "convert")
+        if n and not items:
+            return None
         if not items:
             self.notify("Add or select some audio or video files to convert.", "warn")
             return None
@@ -952,6 +965,10 @@ class MainWindow(QMainWindow):
 
     def open_details(self, items: list[FileItem], album: Album | None = None):
         items = [i for i in items if i.kind in ("audio", "video")]
+        n = len(items)
+        items = self.without_sacd(items, "edit the details of")
+        if n and not items:
+            return None
         if not items:
             self.notify("Select some audio files to edit their tags.", "warn")
             return None
@@ -1003,6 +1020,10 @@ class MainWindow(QMainWindow):
     def check_quality(self, items: list[FileItem], title: str = "", to_page: bool = True) -> None:
         from ..spectrum import analyze_authenticity
         media = [i for i in items if i.kind in ("audio", "video")]
+        n = len(media)
+        media = self.without_sacd(media, "check")
+        if n and not media:
+            return
         if not media:
             self.notify("Nothing to check here.", "warn")
             return
@@ -1047,7 +1068,7 @@ class MainWindow(QMainWindow):
 
     def verify_integrity(self, items: list[FileItem], title: str = "", to_page: bool = True) -> None:
         from ..verify import check_integrity
-        media = [i for i in items if i.kind in ("audio", "video")]
+        media = self.without_sacd([i for i in items if i.kind in ("audio", "video")], "check")
         if not media:
             return
         if to_page:
@@ -1096,6 +1117,10 @@ class MainWindow(QMainWindow):
     def measure_loudness(self, items: list[FileItem], title: str = "", opts=None, to_page: bool = False) -> None:
         from .. import loudness as L
         items = [i for i in items if i.kind == "audio"]
+        n = len(items)
+        items = self.without_sacd(items, "measure")
+        if n and not items:
+            return
         if not items:
             self.notify("Loudness works on audio files.", "warn")
             return
@@ -1209,6 +1234,7 @@ class MainWindow(QMainWindow):
                     template: str = "", encoding: str = "auto") -> None:
         from .. import organize
         from ..split import SplitOptions, can_split, split_file
+        items = self.without_sacd(items, "split")
         if not items:
             return
         opts = SplitOptions(out_dir=out_dir, lossless_format=fmt, template=template or organize.FILENAME_TEMPLATE,

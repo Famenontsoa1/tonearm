@@ -48,8 +48,10 @@ src/tonearm/
   probe.py tools.py jobs.py scan.py       ffprobe, finding tools, parallel jobs, folder scanning
   settings.py                             JSON settings in the platform config folder
   library.py                              files, albums, quality words, problems, remembered checks
+  sacd.py                                 SACD disc images: disc text, areas, tracks, audio frames
   playback/                               audio engine in its own process (engine.py: FFmpeg → ring buffer
-                                          → PortAudio via sounddevice; outputs.py: formats, devices, words),
+                                          → PortAudio via sounddevice; outputs.py: formats, devices, words;
+                                          dsd.py: DSF/DFF/SACD readers, DoP, DSD → PCM commands),
                                           client.py (Player, JSON lines over stdin/stdout), queue.py
   cli.py                                  command line
   desktop/                                PySide6 app (see below)

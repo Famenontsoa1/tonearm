@@ -13,15 +13,14 @@ Two ways to play, and the player always says which one is in use:
   file's sample rate, and leaves the volume to the DAC or amplifier. A file the device can't take as it is isn't
   played in this mode: the player says why instead of converting it quietly.
 
-DSD, Dolby and DTS files aren't played yet: they need conversion or passthrough, which come later.
-Nothing here imports Qt.
+DSD (DSF and DFF files, SACD disc images) is converted to PCM on the fly (176.4 kHz), or, in bit-perfect mode with DoP
+turned on, sent to the DAC untouched as DoP (see dsd.py). Dolby and DTS files aren't played yet: they need decoding or
+passthrough, which come later. Nothing here imports Qt.
 """
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields
-
-from .. import formats
 
 # Raised by the command line or an app to start the audio process from a frozen (PyInstaller) build, where
 # `python -m tonearm.playback` isn't available: the app runs itself again with this argument.
@@ -41,6 +40,8 @@ class Track:
     artist: str = ""
     album: str = ""
     duration: float | None = None
+    sacd_track: int = 0                # a track of an SACD disc image (`path`): its number, 1 and up
+    sacd_area: str = ""                # stereo | multichannel ("": the stereo one, if the disc has it)
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -58,9 +59,6 @@ def unplayable_reason(codec: str | None, profile: str | None = None, kind: str =
         return ("Cue sheets play through their album file",
                 "Play the album: its one long file holds the tracks this cue sheet describes.")
     c = (codec or "").lower()
-    if c == "dsd" or formats.is_dsd(c):
-        return ("DSD can't be played yet",
-                "DSD playback (converted to PCM on the fly, or sent to the DAC as DoP) comes in a later version.")
     if c in DOLBY_CODECS:
         return ("Dolby audio can't be played yet",
                 "Dolby Digital, Dolby Digital Plus and TrueHD need decoding or passthrough to an amplifier, which come "
@@ -82,9 +80,10 @@ def item_unplayable(item) -> tuple[str, str] | None:
 
 
 def make_track(item, uid: str) -> Track:
-    """A Track for a library.FileItem."""
+    """A Track for a library.FileItem (or one of the tracks library.sacd_tracks() gives for a disc image)."""
     return Track(uid=uid, path=str(item.path), title=item.title, artist=item.artist,
-                 album=item.tag("album"), duration=item.duration)
+                 album=item.tag("album"), duration=item.duration, sacd_track=int(item.extra.get("sacd_track") or 0),
+                 sacd_area=item.extra.get("sacd_area") or "")
 
 
 def __getattr__(name):

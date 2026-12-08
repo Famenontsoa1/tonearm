@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from . import formats, tags as tagmod
-from .formats import AUDIO_EXTENSIONS, CUE_EXTENSIONS, VIDEO_EXTENSIONS
+from .formats import AUDIO_EXTENSIONS, CUE_EXTENSIONS, SACD_EXTENSIONS, VIDEO_EXTENSIONS
 from .settings import config_dir
 
 SHORT_CODECS = {"ALAC (Apple Lossless)": "ALAC", "PCM float": "PCM", "Monkey's Audio": "APE"}
@@ -73,7 +73,97 @@ def kind_of(path: Path) -> str | None:
         return "video"
     if s in CUE_EXTENSIONS:
         return "cue"
+    if s in SACD_EXTENSIONS:
+        from .sacd import is_sacd
+        return "audio" if is_sacd(path) else None
     return None
+
+
+# --------------------------------------------------------------------------- SACD disc images
+
+
+def is_sacd_item(it: FileItem) -> bool:
+    """An SACD disc image, or one of its tracks (see sacd_tracks): Tonearm plays them; its other tools can't read
+    them yet."""
+    return it.format == "SACD"
+
+
+def sacd_tracks(it: FileItem) -> list[FileItem]:
+    """The tracks of an SACD disc image's default area, as items of their own (same path, read-only, made once per
+    load): the queue and the album page show these. Any other item gives [it]."""
+    disc = it.extra.get("sacd")
+    if not disc or "sacd_track" in it.extra:
+        return [it]
+    made = it.extra.get("sacd_items")
+    if made is not None:
+        return made
+    out = []
+    total = len(disc["tracks"])
+    for t in disc["tracks"]:
+        ts = tagmod.TagSet()
+        for key in ("album", "albumartist", "date", "label", "copyright", "catalognumber", "discnumber",
+                    "disctotal"):
+            v = it.tag(key)
+            if v:
+                ts.set(key, v)
+        ts.set("title", t["title"] or f"Track {t['number']}")
+        ts.set("artist", t["performer"] or it.tag("albumartist"))
+        ts.set("tracknumber", str(t["number"]))
+        ts.set("tracktotal", str(total))
+        for key in ("composer", "isrc"):
+            if t.get(key):
+                ts.set(key, t[key])
+        qi = tagmod.QuickInfo(codec="dsd", lossless=True, sample_rate=it.qi.sample_rate if it.qi else 0, bits=1,
+                              channels=it.qi.channels if it.qi else 2, duration=t["duration"])
+        out.append(FileItem(it.path, "audio", tags=ts, qi=qi, taggable=False, format="SACD", quality=it.quality,
+                            duration=t["duration"], loaded=True, order=it.order,
+                            extra={"sacd_track": t["number"], "sacd_area": disc["area"], "sacd_disc": it,
+                                   "id": f"{it.extra.get('id')}:{t['number']}" if it.extra.get("id") else None}))
+    it.extra["sacd_items"] = out
+    return out
+
+
+def expand_sacd(items: Iterable[FileItem]) -> list[FileItem]:
+    """These items with each SACD disc image replaced by its tracks."""
+    out = []
+    for it in items:
+        out.extend(sacd_tracks(it) if it.extra.get("sacd") else [it])
+    return out
+
+
+def _load_sacd(item: FileItem) -> None:
+    from .sacd import read_disc
+    disc = read_disc(item.path)
+    area = disc.area()
+    ts = tagmod.TagSet()
+    ts.set("album", disc.title or disc.album_title or item.path.stem)
+    ts.set("albumartist", disc.artist or disc.album_artist)
+    ts.set("artist", disc.artist or disc.album_artist)
+    ts.set("date", disc.date)
+    ts.set("label", disc.publisher)
+    ts.set("copyright", disc.copyright)
+    ts.set("catalognumber", disc.catalog)
+    if disc.set_size > 1:
+        ts.set("discnumber", str(disc.set_number))
+        ts.set("disctotal", str(disc.set_size))
+    ts.set("title", disc.title or item.path.stem)
+    item.tags = ts
+    item.taggable = False
+    item.format = "SACD"
+    item.qi = tagmod.QuickInfo(codec="dsd", lossless=True, sample_rate=area.dsd_rate, bits=1, channels=area.channels,
+                               duration=area.duration)
+    item.duration = area.duration
+    item.tracks = len(area.tracks)
+    words = [item.qi.quality_label(), "stereo" if area.kind == "stereo" else f"{area.channels} channels"]
+    if area.dst:
+        words.append("DST")
+    item.quality = ", ".join(words)
+    item.extra.pop("sacd_items", None)
+    item.extra["sacd"] = {
+        "area": area.kind, "areas": [a.kind for a in disc.areas], "dst": area.dst, "channels": area.channels,
+        "tracks": [{"number": t.number, "title": t.title, "performer": t.performer, "composer": t.composer,
+                    "isrc": t.isrc, "duration": t.duration} for t in area.tracks],
+    }
 
 
 # --------------------------------------------------------------------------- quality words
@@ -283,7 +373,9 @@ def load_item(item: FileItem, cache: ChecksCache | None = None) -> FileItem:
     except OSError:
         item.size, stamp = 0, ""
     try:
-        if item.kind == "cue":
+        if p.suffix.lower() in SACD_EXTENSIONS:
+            _load_sacd(item)
+        elif item.kind == "cue":
             from .cue import load_cue, resolve_audio_file
             sheet = load_cue(p)
             item.format = "CUE sheet"
@@ -483,7 +575,7 @@ class Album:
         return " and ".join(names[:3]) if names else ""
 
     def summary(self) -> str:
-        n = len(self.items)
+        n = len(expand_sacd(self.items))
         word = "file" if self.kind == "video" else "track"
         parts = [f"{n} {word}{'' if n == 1 else 's'}"]
         if self.duration:

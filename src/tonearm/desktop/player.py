@@ -15,7 +15,8 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QFrame, QHBox
                                QSizePolicy, QSlider, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QWidgetAction)
 
 from .. import formats
-from ..playback import Track, item_unplayable
+from ..library import expand_sacd
+from ..playback import Track, item_unplayable, make_track
 from ..playback.client import Player
 from ..playback.queue import PlayQueue
 from . import icons, theme
@@ -66,7 +67,8 @@ class PlayerController(QObject):
         self._held: dict | None = None
         self._engine_event.connect(self._on_event)       # events come from a reader thread: queued to this one
         self.player = Player(self._engine_event.emit)
-        self.player.configure(device=s.play_device, bitperfect=bool(s.play_bitperfect), volume=float(s.play_volume))
+        self.player.configure(device=s.play_device, bitperfect=bool(s.play_bitperfect), volume=float(s.play_volume),
+                              dop=bool(s.play_dop))
         self.apply_tool_paths()
 
     # ------------------------------------------------------------------ reading
@@ -89,13 +91,15 @@ class PlayerController(QObject):
         return bool(self.main.settings.play_bitperfect)
 
     @property
+    def dop(self) -> bool:
+        return bool(self.main.settings.play_dop)
+
+    @property
     def volume(self) -> float:
         return float(self.main.settings.play_volume)
 
     def _track(self, entry) -> Track:
-        it = entry.item
-        return Track(uid=entry.uid, path=str(it.path), title=it.title, artist=it.artist, album=it.tag("album"),
-                     duration=it.duration)
+        return make_track(entry.item, entry.uid)
 
     def _following(self) -> Track | None:
         i = self.queue.following(auto=True)
@@ -103,9 +107,9 @@ class PlayerController(QObject):
 
     @staticmethod
     def playable(items) -> tuple[list, dict[str, int]]:
-        """(items Tonearm can play, {reason: how many} for the others)."""
+        """(items Tonearm can play, {reason: how many} for the others). An SACD disc image becomes its tracks."""
         ok, left_out = [], {}
-        for it in items:
+        for it in expand_sacd(items):
             if it.kind not in ("audio", "video"):
                 continue
             why = item_unplayable(it)
@@ -258,6 +262,11 @@ class PlayerController(QObject):
     def set_bitperfect(self, on: bool) -> None:
         self.main.settings.play_bitperfect = bool(on)
         self.player.configure(bitperfect=bool(on))
+        self.changed.emit()
+
+    def set_dop(self, on: bool) -> None:
+        self.main.settings.play_dop = bool(on)
+        self.player.configure(dop=bool(on))
         self.changed.emit()
 
     def set_device(self, device_id: str) -> None:
@@ -848,6 +857,15 @@ def output_menu(ctl: PlayerController, parent) -> QMenu:
     bp.setChecked(ctl.bitperfect)
     bp.toggled.connect(ctl.set_bitperfect)
     m.addAction(bp)
+    dop = QAction("Send DSD as DoP", m)
+    dop.setCheckable(True)
+    dop.setChecked(ctl.dop)
+    dop.setEnabled(ctl.bitperfect)
+    dop.setToolTip("In bit-perfect mode, DSD goes to the DAC untouched as DoP. Only for DACs that take DoP.")
+    dop.toggled.connect(ctl.set_dop)
+    m.addAction(dop)
+    if ctl.bitperfect:
+        _note(m, "For DACs that take DoP: others play it as noise. Off, DSD is converted to 176.4 kHz PCM.")
     m.addSeparator()
     _note(m, "Output", theme.TEXT3, bold=False)
     group = QActionGroup(m)

@@ -13,6 +13,7 @@ Examples
     tonearm loudness ~/Music/Album
     tonearm check ~/Downloads/suspicious.flac
     tonearm play ~/Music/Album --bit-perfect
+    tonearm play disc.iso --bit-perfect --dop
     tonearm web
 """
 
@@ -438,7 +439,9 @@ def cmd_play(args, s: Settings) -> int:
     from .playback import Track
     from .playback.client import Player
 
-    files = _files(args)
+    files = expand(args.paths, sacd=True)
+    if not files:
+        raise SystemExit("No matching audio/video files found.")
     device = s.play_device if args.device is None else args.device
     if device.isdigit():
         from .playback.outputs import list_devices
@@ -450,7 +453,26 @@ def cmd_play(args, s: Settings) -> int:
         device = devices[k - 1].id
     bitperfect = s.play_bitperfect if args.bit_perfect is None else args.bit_perfect
     volume = s.play_volume if args.volume is None else max(0, min(100, args.volume)) / 100
-    tracks = [Track(uid=str(i), path=str(f), title=f.name) for i, f in enumerate(files)]
+    dop = s.play_dop if args.dop is None else args.dop
+    tracks: list[Track] = []
+    names: list[str] = []
+    for f in files:
+        if f.suffix.lower() == ".iso":           # an SACD disc image: each of its tracks
+            from .sacd import NotSacd, read_disc
+            try:
+                area = read_disc(f).area(args.area)
+            except NotSacd as e:
+                _p(f"Error: {e}")
+                continue
+            for t in area.tracks:
+                tracks.append(Track(uid=str(len(tracks)), path=str(f), title=t.title, duration=t.duration,
+                                    sacd_track=t.number, sacd_area=area.kind))
+                names.append(f"{f.name}, track {t.number}" + (f": {t.title}" if t.title else ""))
+        else:
+            tracks.append(Track(uid=str(len(tracks)), path=str(f), title=f.name))
+            names.append(f.name)
+    if not tracks:
+        return 1
     done = threading.Event()
     playing = {"index": 0, "failed": 0}
     shown_output: list[dict] = []
@@ -470,7 +492,7 @@ def cmd_play(args, s: Settings) -> int:
         elif kind == "track":
             i = int(e["track"])
             playing["index"] = i
-            _p(f"[{i + 1}/{len(tracks)}] {Path(tracks[i].path).name}  ({e.get('source') or ''})")
+            _p(f"[{i + 1}/{len(tracks)}] {names[i]}  ({e.get('source') or ''})")
             player.set_next(after(i))
         elif kind == "verified":
             _p(f"  {'Verified' if e.get('ok') else 'Not verified'}: {e['message']}")
@@ -489,7 +511,7 @@ def cmd_play(args, s: Settings) -> int:
             done.set()
 
     player = Player(on_event)
-    player.configure(device=device, bitperfect=bitperfect, volume=volume, ffmpeg=s.ffmpeg_path or None,
+    player.configure(device=device, bitperfect=bitperfect, volume=volume, dop=dop, ffmpeg=s.ffmpeg_path or None,
                      ffprobe=s.ffprobe_path or None)
     start = max(0.0, args.start or 0.0)
     player.play(tracks[0], next=after(0), start=start)
@@ -628,6 +650,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="play like any app, mixed with other sounds (the default)")
     sp.add_argument("--device", help="an output's number or id from `tonearm devices` (default: the one picked in "
                                      "the app, or the system's)")
+    sp.add_argument("--dop", dest="dop", action="store_true", default=None,
+                    help="with --bit-perfect, send DSD (DSF, DFF, SACD) untouched as DoP, for DACs that take it")
+    sp.add_argument("--no-dop", dest="dop", action="store_false", help="convert DSD to 176.4 kHz PCM (the default)")
+    sp.add_argument("--area", choices=["stereo", "multichannel"],
+                    help="which area of an SACD disc to play (default: stereo, if the disc has it)")
     sp.add_argument("--volume", type=float, help="0 to 100 (shared mode only)")
     sp.add_argument("--start", type=float, help="start this many seconds into the first file")
     add("devices", cmd_devices, "list the sound outputs Tonearm can play on", paths=False)

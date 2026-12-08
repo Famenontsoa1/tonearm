@@ -82,7 +82,7 @@ def played(captured: bytes, *expected: bytes) -> bool:
 
 def test_unplayable_reasons_are_plain():
     assert unplayable_reason("flac") is None and unplayable_reason("mp3") is None
-    assert unplayable_reason("dsd_lsbf_planar")[0] == "DSD can't be played yet"
+    assert unplayable_reason("dsd_lsbf_planar") is None and unplayable_reason("dst") is None
     assert unplayable_reason("eac3")[0] == "Dolby audio can't be played yet"
     assert unplayable_reason("truehd")[0] == "Dolby audio can't be played yet"
     assert unplayable_reason("dts")[0] == "DTS audio can't be played yet"
@@ -97,7 +97,7 @@ def test_item_unplayable(media, tmp_path):
 
     assert item_unplayable(item(media["flac16"])) is None
     assert item_unplayable(item(media["cue"]))[0].startswith("Cue sheets")
-    assert item_unplayable(item(write_dsf(tmp_path / "x.dsf")))[0] == "DSD can't be played yet"
+    assert item_unplayable(item(write_dsf(tmp_path / "x.dsf"))) is None
 
 
 # --------------------------------------------------------------------------- formats and words
@@ -210,8 +210,7 @@ def test_a_new_format_reopens_the_output(media, tmp_path, null_output, whole_fil
 def test_files_it_cant_play_say_why(media, tmp_path, null_output):
     ac3 = tmp_path / "film.ac3"
     ff("-f", "lavfi", "-i", "sine=f=440:d=1", "-ac", "2", "-c:a", "ac3", str(ac3))
-    cases = {write_dsf(tmp_path / "x.dsf"): "DSD can't be played yet.",
-             ac3: "Dolby audio can't be played yet.",
+    cases = {ac3: "Dolby audio can't be played yet.",
              tmp_path / "gone.flac": "gone.flac isn't there any more. It may have been moved, renamed or deleted."}
     run = Run(tmp_path)
     for path, message in cases.items():
@@ -447,7 +446,7 @@ def test_desktop_plays_an_album_and_lets_go_of_files_it_writes(desktop, media, c
     pb = w.playback
     assert [e.item.path.name for e in pb.queue.entries] == ["01 First.flac", "02 Second.flac"]
     dsd_item = next(i for i in w.model.items if i.path == dsf)
-    assert pb.playable([dsd_item, album.items[0]]) == ([album.items[0]], {"DSD can't be played yet": 1})
+    assert pb.playable([dsd_item, album.items[0]]) == ([dsd_item, album.items[0]], {})
     w.until(lambda: pb.state == "playing" and pb.position > 0.3)
     assert w.player_bar.isVisible() and w.player_bar.title.text() == "Track 1"
     assert pb.output["title"] == "Shared output"
@@ -481,3 +480,43 @@ def test_desktop_plays_an_album_and_lets_go_of_files_it_writes(desktop, media, c
     w.pump(0.2)
     assert not w.player_bar.isVisible() and not w.queue_panel.isVisible()
     assert dsf.exists()
+
+
+def test_desktop_plays_an_sacd_disc_track_by_track(desktop, tmp_path):
+    from conftest import write_sacd_iso
+    w = desktop
+    folder = tmp_path / "Discs"
+    folder.mkdir()
+    iso = write_sacd_iso(folder / "disc.iso", (0.6, 0.6))
+    w.add_paths([str(folder)])
+    w.until(lambda: len(w.model.items) == 1 and w.model.items[0].loaded and w.albums)
+    w.pump(0.3)
+    album = w.albums[0]
+    assert album.title == "Test Disc" and album.summary().startswith("2 tracks")
+    w.open_album(album)
+    page = w.album_page
+    assert [it.title for it in page.tracks.model_.items] == ["Track 1 é", "Track 2 é"]
+    assert not page.btn_convert.isVisible() and not page.btn_edit.isVisible()
+    page.btn_play.click()
+    pb = w.playback
+    assert [e.item.title for e in pb.queue.entries] == ["Track 1 é", "Track 2 é"]
+    assert all(e.item.path == iso for e in pb.queue.entries)
+    w.until(lambda: pb.state == "playing" and pb.output is not None)
+    assert pb.output["title"] == "DSD to PCM 176.4 kHz" and pb.output["source"] == "SACD DSD64"
+    assert page._album_playing()
+    w.until(lambda: pb.current is pb.queue.entries[1].item, limit=20)
+
+    # The other tools say they can't read disc images yet, instead of failing on them.
+    said = []
+    w.notify = lambda text, level="info": said.append(text)
+    assert w.open_convert(list(page.tracks.model_.items)) is None
+    assert said == ["Tonearm plays SACD disc images, but can't convert them yet."]
+
+    # DoP: a switch in the output menu, for bit-perfect mode.
+    from tonearm.desktop.player import output_menu
+    pb.set_bitperfect(True)
+    dop = next(a for a in output_menu(pb, w).actions() if a.text() == "Send DSD as DoP")
+    assert dop.isEnabled() and not dop.isChecked()
+    dop.trigger()
+    assert w.settings.play_dop is True and pb.player.config["dop"] is True
+    pb.clear()

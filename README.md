@@ -75,11 +75,17 @@ The button with the lamp in the player bar says what happens to the sound on its
 
 The audio engine runs in its own process, so a busy job never makes the sound stutter. Before
 Tonearm writes to a file that is playing (tags, ReplayGain, renaming), it lets go of it and picks
-up where it was afterwards. Not yet: DSD (converted to PCM or sent as DoP) and Dolby or DTS
-passthrough; those files say they can't be played yet.
+up where it was afterwards.
+
+DSD plays too: DSF and DFF files, and SACD disc images (`.iso` rips), track by track with the
+disc's own titles. It is converted to PCM at 176.4 kHz (**DSD to PCM 176.4 kHz**), which
+every device plays. A DAC that takes DoP can get the DSD untouched: turn on **Send DSD as DoP**
+(Settings, Playback, or the output menu) in bit-perfect mode, and the player reads **DoP, DSD64
+untouched**. DST-compressed discs only decode to PCM, so they are always converted. Not yet: Dolby
+or DTS passthrough; those files say they can't be played yet.
 
 From the command line: `tonearm devices` lists the outputs, `tonearm play ~/Music/Album
---bit-perfect` plays.
+--bit-perfect` plays, `tonearm play disc.iso --bit-perfect --dop` plays an SACD as DoP.
 
 ## Install on a Mac
 

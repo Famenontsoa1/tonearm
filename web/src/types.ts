@@ -34,7 +34,7 @@ export interface Track {
 export interface PlayInfo {
   /** MIME type of the file as it is, for canPlayType; null when only FLAC made on the fly will do. */
   mime: string | null;
-  /** "DSD can't be played yet", or null when it can be played. */
+  /** "Dolby audio can't be played yet", or null when it can be played. */
   unplayable: string | null;
   /** Why not, in a sentence. */
   why: string | null;

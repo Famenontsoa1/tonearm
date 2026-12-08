@@ -264,7 +264,9 @@ def test_browser_playback(server, music, tmp_path):
     assert by_name["mp3.mp3"]["play"]["mime"] == "audio/mpeg"
     assert by_name["clip.mp4"]["play"]["mime"] is None          # a video: its sound comes as FLAC
     assert "decodes it" in by_name["clip.mp4"]["play"]["stream"]
-    assert by_name["dsd.dsf"]["play"]["unplayable"] == "DSD can't be played yet"
+    dsf = by_name["dsd.dsf"]
+    assert dsf["play"]["unplayable"] is None and dsf["play"]["mime"] is None
+    assert "converts it to PCM (24-bit / 176.4 kHz)" in dsf["play"]["stream"]
 
     src = music / "Album" / "flac16.flac"
     r = c.get(f"/api/items/{flac['id']}/audio", headers={"Range": "bytes=100-199"})
@@ -286,11 +288,18 @@ def test_browser_playback(server, music, tmp_path):
     assert streamed(by_name["flac24.flac"]["id"], "pcm_s24le") == pcm(hires, "pcm_s24le")
     assert len(streamed(by_name["clip.mp4"]["id"])) > 0
 
-    for name, code in (("dsd.dsf", 409), ("album.cue", 409)):
-        for kind in ("audio", "stream"):
-            r = c.get(f"/api/items/{by_name[name]['id']}/{kind}")
-            assert r.status_code == code and r.json()["error"], (name, kind)
-    assert "can't be played yet" in c.get(f"/api/items/{by_name['dsd.dsf']['id']}/audio").json()["error"]
+    for kind in ("audio", "stream"):
+        r = c.get(f"/api/items/{by_name['album.cue']['id']}/{kind}")
+        assert r.status_code == 409 and r.json()["error"], kind
+    r = c.get(f"/api/items/{dsf['id']}/audio")
+    assert r.status_code == 409 and "Browsers can't play DSD as it is" in r.json()["error"]
+    r = c.get(f"/api/items/{dsf['id']}/stream")
+    assert r.status_code == 200 and r.headers["content-type"] == "audio/flac"
+    out = tmp_path / "dsd.flac"
+    out.write_bytes(r.content)
+    from tonearm.probe import probe
+    st = probe(out).primary
+    assert (st.sample_rate, st.bits) == (176400, 24)
     assert c.get(f"/api/items/{flac['id']}/stream", params={"start": "soon"}).status_code == 400
     assert c.get("/api/items/nope/audio").status_code == 404
     (music / "Album" / "mp3.mp3").unlink()
@@ -334,3 +343,37 @@ def test_stream_stops_ffmpeg_when_the_browser_goes_away(server, music, monkeypat
     finally:
         srv.should_exit = True
         th.join(5)
+
+
+def test_sacd_disc_tracks_in_the_browser(server, music, tmp_path):
+    """A disc image is listed once, its album lists its tracks, and each track streams as FLAC (converted DSD)."""
+    from conftest import dsd_bytes, write_sacd_iso
+    app, lib, jobs = server
+    discs = music / "Discs"
+    discs.mkdir()
+    write_sacd_iso(discs / "disc.iso", (0.4, 0.4), dst=True, payload=dsd_bytes(0.8))
+    c = TestClient(app, base_url=LOCAL)
+    files = c.get("/api/browse", params={"path": str(discs)}).json()["files"]
+    assert [(f["name"], f["kind"]) for f in files] == [("disc.iso", "audio")]
+    post(c, "/api/library/add", {"paths": [str(discs)]})
+    wait_loaded(lib, 1)
+    snap = c.get("/api/library").json()
+    disc = next(i for i in snap["items"] if i["name"] == "disc.iso" and not i["part_of"])
+    tracks = [i for i in snap["items"] if i["part_of"] == disc["id"]]
+    assert [t["title"] for t in tracks] == ["Track 1 é", "Track 2 é"]
+    assert [t["id"] for t in tracks] == [f"{disc['id']}:1", f"{disc['id']}:2"]
+    album = next(a for a in snap["albums"] if a["title"] == "Test Disc")
+    assert album["items"] == [t["id"] for t in tracks] and album["summary"].startswith("2 tracks")
+    assert tracks[0]["play"]["mime"] is None and "converts it to PCM" in tracks[0]["play"]["stream"]
+    r = c.get(f"/api/items/{tracks[1]['id']}/stream", params={"start": 0.2})
+    assert r.status_code == 200 and r.headers["content-type"] == "audio/flac"
+    out = tmp_path / "track2.flac"
+    out.write_bytes(r.content)
+    from conftest import pcm
+    from tonearm.probe import probe
+    assert probe(out).primary.sample_rate == 176400
+    assert len(pcm(out, "pcm_s32le")) / 8 / 176400 == pytest.approx(0.2, abs=0.02)     # from 0.2 s to the end
+    assert c.get(f"/api/items/{tracks[0]['id']}/audio").status_code == 409
+    assert c.get(f"/api/items/{disc['id']}:9/stream").status_code == 404
+    from tonearm.server.jobmanager import media_items
+    assert media_items([lib.get(disc["id"]), lib.get(tracks[0]["id"])]) == []     # the tools leave them alone

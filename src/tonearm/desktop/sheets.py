@@ -1362,13 +1362,16 @@ class SettingsSheet(Overlay):
         refresh = button("Look again")
         refresh.clicked.connect(main.playback.refresh_devices)
         self.bitperfect = Switch("Bit-perfect playback", s.play_bitperfect)
+        self.dop = Switch("Send DSD as DoP", s.play_dop)
         pg.addWidget(field_label("Sound output"), 0, 0)
         pg.addLayout(hbox(self.device, refresh, None, spacing=10), 0, 1)
         self.device_note = label("", "small", wrap=True)
         pg.addWidget(self.device_note, 1, 1)
         pg.addWidget(self.bitperfect, 2, 1)
         pg.addWidget(label(BITPERFECT_WORDS, "small", wrap=True), 3, 1)
-        pg.setRowStretch(4, 1)
+        pg.addWidget(self.dop, 4, 1)
+        pg.addWidget(label(DOP_WORDS, "small", wrap=True), 5, 1)
+        pg.setRowStretch(6, 1)
         pg.setColumnStretch(1, 1)
         tabs.addTab(play, "Playback")
         main.playback.devices_changed.connect(self._fill_devices)
@@ -1436,6 +1439,8 @@ class SettingsSheet(Overlay):
             pb.set_device(self.device.currentData() or "")
         if self.bitperfect.isChecked() != bool(s.play_bitperfect):
             pb.set_bitperfect(self.bitperfect.isChecked())
+        if self.dop.isChecked() != bool(s.play_dop):
+            pb.set_dop(self.dop.isChecked())
         s.save()
         super().accept()
 
@@ -1445,6 +1450,10 @@ class SettingsSheet(Overlay):
             self.main.apply_accent(self._accent0)
         super().reject()
 
+
+DOP_WORDS = ("DSD files and SACD discs are converted to 176.4 kHz PCM, which every device plays. With this on, in "
+             "bit-perfect mode, they go to the DAC untouched as DoP instead. Only for DACs that take DoP: others "
+             "play it as noise. DST-compressed discs are always converted.")
 
 BITPERFECT_WORDS = {
     "darwin": "Tonearm takes the device for itself (other apps go quiet while it plays), switches it to each file's "

@@ -12,8 +12,9 @@ import threading
 from pathlib import Path
 
 from .. import formats
-from ..library import (PALETTES, Album, ChecksCache, _seed, FileItem, Loader, forget_folder_images, group_albums,
-                       item_issue, kind_of, long_quality, quality_kind, short_quality, suggestions, track_gain_db)
+from ..library import (PALETTES, Album, ChecksCache, _seed, FileItem, Loader, expand_sacd, forget_folder_images,
+                       group_albums, item_issue, kind_of, long_quality, quality_kind, sacd_tracks, short_quality,
+                       suggestions, track_gain_db)
 from ..scan import expand
 from ..settings import Settings
 from .events import EventHub
@@ -80,8 +81,8 @@ class Library:
             try:
                 if e.is_dir():
                     folders.append({"name": e.name, "path": e.path})
-                elif e.is_file() and kind_of(Path(e.name)):
-                    files.append({"name": e.name, "path": e.path, "kind": kind_of(Path(e.name)),
+                elif e.is_file() and kind_of(Path(e.path)):
+                    files.append({"name": e.name, "path": e.path, "kind": kind_of(Path(e.path)),
                                   "size": e.stat().st_size})
             except OSError:
                 continue
@@ -95,7 +96,7 @@ class Library:
     def add(self, paths: list[str], *, remember: bool = True) -> list[str]:
         """Scan folders/files (server-side paths inside the roots) and start loading them. Returns new IDs."""
         given = [str(self.allowed(p)) for p in paths]
-        found = expand(given, cue=True)
+        found = expand(given, cue=True, sacd=True)
         if not remember:
             excluded = set(Settings.load().library_excluded)
             found = [f for f in found if str(f) not in excluded]
@@ -144,6 +145,7 @@ class Library:
             self.add(roots, remember=False)
 
     def remove(self, ids: list[str]) -> int:
+        ids = [i.split(":", 1)[0] for i in ids]          # an SACD track ("disc:3") stands for its disc image
         with self._lock:
             gone = [self._items.pop(i) for i in ids if i in self._items]
         if not gone:
@@ -175,8 +177,15 @@ class Library:
     # ------------------------------------------------------------------ lookups and changes
 
     def get(self, ident: str) -> FileItem | None:
+        """The item with this ID; "<disc id>:<n>" is track n of an SACD disc image."""
+        disc, _, n = ident.partition(":")
         with self._lock:
-            return self._items.get(ident)
+            it = self._items.get(disc)
+        if it is None or not n:
+            return it
+        if not n.isdigit() or not it.extra.get("sacd"):
+            return None
+        return next((t for t in sacd_tracks(it) if t.extra.get("sacd_track") == int(n)), None)
 
     def items(self) -> list[FileItem]:
         with self._lock:
@@ -246,6 +255,7 @@ class Library:
             "tracks": it.tracks, "track_gain": track_gain_db(it),
             "status": it.status, "level": it.level, "detail": it.detail,
             "checks": it.checks, "issue": item_issue(it), "play": play_info(it),
+            "part_of": it.extra["sacd_disc"].extra.get("id") if "sacd_disc" in it.extra else None,
         }
 
     def album_json(self, a: Album) -> dict:
@@ -263,7 +273,7 @@ class Library:
             "release_type": rt, "release_kind": release_kind(a, rt),
             "art": {"seed": seed, "colors": list(PALETTES[seed % len(PALETTES)])}, "has_replaygain": a.has_replaygain, "album_gain": a.album_gain(),
             "splittable": a.splittable, "checks": {"text": chk[0], "level": chk[1]} if chk else None,
-            "items": [i.extra.get("id") for i in a.items], "cues": [i.extra.get("id") for i in a.cues],
+            "items": [i.extra.get("id") for i in expand_sacd(a.items)], "cues": [i.extra.get("id") for i in a.cues],
         }
 
     def snapshot(self) -> dict:
@@ -274,7 +284,9 @@ class Library:
         return {
             "version": version,
             "loaded": all(i.loaded for i in items),
-            "items": [self.item_json(i) for i in items],
+            # An SACD disc image is listed with its tracks ("part_of" it), which the albums list instead of it.
+            "items": [self.item_json(i) for i in items]
+            + [self.item_json(t) for i in items if i.extra.get("sacd") for t in sacd_tracks(i)],
             "albums": [self.album_json(a) for a in albums],
             "suggestions": [{"key": s.key, "title": s.title, "text": s.text,
                              "albums": [album_id(a) for a in s.albums],
@@ -299,6 +311,10 @@ def play_info(it: FileItem) -> dict:
     why = item_unplayable(it) if it.loaded or it.kind == "cue" else None
     mime = None
     codec = (it.qi.codec if it.qi else "") or ""
+    if codec == "dsd" or formats.is_dsd(codec):
+        return {"mime": None, "unplayable": why[0] if why else None, "why": why[1] if why else None,
+                "stream": "Browsers can't play DSD, so Tonearm converts it to PCM (24-bit / 176.4 kHz) and sends "
+                          "that as FLAC, made as it plays"}
     if it.kind == "audio":
         mime = _MIME.get(it.path.suffix.lower())
         mime = _CODEC_MIME.get((mime, codec), mime)

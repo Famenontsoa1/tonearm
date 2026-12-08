@@ -252,7 +252,9 @@ class JobManager:
 
 
 def media_items(items: list[FileItem]) -> list[FileItem]:
-    return [i for i in items if i.kind in ("audio", "video")]
+    """Audio and video files the tools can read: not SACD disc images, which only playback reads for now."""
+    from ..library import is_sacd_item
+    return [i for i in items if i.kind in ("audio", "video") and not is_sacd_item(i)]
 
 
 def check_quality(lib: Library, items: list[FileItem]) -> JobSpec:

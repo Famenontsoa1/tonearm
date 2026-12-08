@@ -15,6 +15,8 @@ interface RawItem {
   title: string; artist: string; track: number | null; disc: number | null;
   quality_short: string; quality_kind: string; duration: number | null; size: number | null;
   track_gain: number | null; status: string; level: string; issue: string | null; play?: PlayInfo;
+  /** Set on the tracks of an SACD disc image: the disc's own item ID. Albums list these tracks, not the disc. */
+  part_of?: string | null;
 }
 interface RawAlbum {
   id: string; title: string; artist: string; kind: "audio" | "video"; year: string; order: number;
@@ -57,7 +59,7 @@ export function fromSnapshot(raw: RawSnapshot): Library {
     };
   });
   const suggestions: Suggestion[] = raw.suggestions.map((s) => ({ key: s.key, title: s.title, text: s.text, albumIds: s.albums }));
-  const media = raw.items.filter((i) => i.kind !== "cue");
+  const media = raw.items.filter((i) => i.kind !== "cue" && !i.part_of);
   return {
     albums, suggestions,
     counts: {

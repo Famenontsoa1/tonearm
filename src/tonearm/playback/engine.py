@@ -10,8 +10,12 @@ Inside, FFmpeg decodes each file into a ring buffer (one feeder thread), PortAud
 sound card, and the main thread answers commands and reports positions. When the next file has the same format, the
 feeder carries straight on into it, so albums play without gaps.
 
+DSD takes one of two roads (see dsd.py): converted to PCM by FFmpeg (SACD images can't be opened by FFmpeg, so their
+frames are piped into it), or, as DoP, read by Tonearm itself and packed into PCM samples with no FFmpeg at all. With
+DoP the sound card's thread writes the DoP markers as the samples go out, and plays DoP silence, never zeros.
+
 Commands (one JSON object per line, "cmd" says which):
-  config {ffmpeg, ffprobe, device, bitperfect, volume, null}  play {track, next, start, paused}
+  config {ffmpeg, ffprobe, device, bitperfect, volume, null, dop}  play {track, next, start, paused}
   next {track}  pause  resume  toggle  seek {position}  stop  release  volume {value}  devices {refresh}  quit
 Events (one JSON object per line, "type" says which):
   ready  state  position  track  output  ended  verified  error  warning  devices
@@ -28,12 +32,13 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
-from .. import tools
-from . import Track
+from .. import formats, sacd, tools
+from . import Track, dsd
 from .outputs import (CantPlay, Opened, PlaybackUnavailable, SourceInfo, StreamFormat, candidates, channel_plan,
-                      describe, find_device, list_devices, open_stream)
+                      describe, find_device, khz, list_devices, open_stream)
 
 CHUNK = 64 * 1024
 RING_SECONDS = 4.0
@@ -58,6 +63,11 @@ def probe_source(path: str, want_md5: bool = True) -> SourceInfo:
                      bitrate=st.bit_rate or (info.bit_rate if len(info.audio) == 1 else None))
     if src.codec.startswith("pcm_"):
         src.name = "AIFF" if Path(path).suffix.lower() in (".aif", ".aiff", ".aifc") else "WAV"
+    if formats.is_dsd(src.codec):
+        src.dsd_rate = (src.rate or 0) * 8              # FFmpeg counts DSD bytes: an eighth of the DSD rate
+        src.dst = src.codec == "dst"
+        src.lossless = False
+        src.name = {".dsf": "DSF", ".dff": "DFF", ".dsdiff": "DFF"}.get(Path(path).suffix.lower(), "DSD")
     if want_md5 and src.codec == "flac" and Path(path).suffix.lower() == ".flac":
         try:
             from mutagen.flac import FLAC
@@ -79,8 +89,9 @@ def unplayable(info: SourceInfo) -> str | None:
 
 
 class Source:
-    def __init__(self, track: Track, info: SourceInfo, start: float):
+    def __init__(self, track: Track, info: SourceInfo, start: float, dsd_src: dsd.DsdSource | None = None):
         self.track, self.info, self.start = track, info, max(0.0, start)
+        self.dsd = dsd_src             # where the DSD bits come from (DoP, and SACD images for FFmpeg)
         self.proc: subprocess.Popen | None = None
         self.written = 0
         self.read = 0
@@ -183,6 +194,8 @@ class Ring:
                     self.current, self.current_at = src, at
                     self.events.append(("started", src))
                 limit = self.w - self.r
+                if not self.eof:
+                    limit -= limit % self.fmt.frame_bytes      # whole frames only (DoP markers go by frame)
                 if self.marks:
                     limit = min(limit, self.marks[0][0] - self.r)
                 k = min(n - copied, limit)
@@ -231,6 +244,10 @@ class Engine:
         self.lock = threading.RLock()
         self.device_id = ""
         self.bitperfect = False
+        self.dop = False                   # DSD as DoP (bit-perfect mode only)
+        self.stamper: dsd.DopStamper | None = None
+        self._no_dop: dict[tuple, str] = {}       # (device id, rate): why it didn't take DoP
+        self._discs: dict[str, tuple] = {}        # SACD images read so far: path -> (size, mtime, Disc)
         self.volume = 1.0
         self.gain = 1.0
         self.null_options: dict = {}
@@ -261,37 +278,47 @@ class Engine:
         try:
             fmt = self.out.fmt if self.out is not None else None
             n = frames * (fmt.frame_bytes if fmt else 4)
-            ring = self.ring
-            if status is not None and getattr(status, "output_underflow", False):
-                self.underruns += 1
-            if ring is None or self.paused or fmt is None:
-                self._silence(outdata, 0, n)
-                return
-            if self.buffering:
-                if ring.available() >= int(PREBUFFER_SECONDS * fmt.rate) * fmt.frame_bytes or ring.eof:
-                    self.buffering = False
-                else:
-                    self._silence(outdata, 0, n)
-                    return
-            got = ring.read_into(outdata, n)
-            if got < n:
-                self._silence(outdata, got, n)
-                if not ring.eof:
-                    self.underruns += 1
-                    src = ring.current
-                    if src is not None:
-                        src.dropouts += 1
-            if got and self.gain != 1.0 and fmt.dtype == "float32":
-                import numpy as np
-                a = np.frombuffer(outdata, dtype=np.float32, count=got // 4)
-                a *= self.gain
+            stamper = self.stamper if fmt is not None and fmt.dop else None
+            self._fill(outdata, n, fmt, stamper, status)
+            if stamper is not None:
+                stamper.stamp(outdata, frames)
         except Exception:                 # never let the sound card's thread die: play silence instead
             try:
                 self._silence(outdata, 0, len(outdata))
             except Exception:
                 pass
 
-    def _silence(self, out, a: int, b: int) -> None:
+    def _fill(self, outdata, n: int, fmt: StreamFormat | None, stamper, status) -> None:
+        ring = self.ring
+        if status is not None and getattr(status, "output_underflow", False):
+            self.underruns += 1
+        if ring is None or self.paused or fmt is None:
+            self._silence(outdata, 0, n, stamper)
+            return
+        if self.buffering:
+            if ring.available() >= int(PREBUFFER_SECONDS * fmt.rate) * fmt.frame_bytes or ring.eof:
+                self.buffering = False
+            else:
+                self._silence(outdata, 0, n, stamper)
+                return
+        got = ring.read_into(outdata, n)
+        if got < n:
+            self._silence(outdata, got, n, stamper)
+            if not ring.eof:
+                self.underruns += 1
+                src = ring.current
+                if src is not None:
+                    src.dropouts += 1
+        if got and stamper is None and self.gain != 1.0 and fmt.dtype == "float32":
+            import numpy as np
+            a = np.frombuffer(outdata, dtype=np.float32, count=got // 4)
+            a *= self.gain
+
+    def _silence(self, out, a: int, b: int, stamper: dsd.DopStamper | None = None) -> None:
+        """Bytes a..b of `out` become silence: zeros, or for DoP the DSD idle pattern (stamped with markers after)."""
+        if stamper is not None:
+            stamper.silence(out, a, b)
+            return
         z = self._zeros
         while a < b:
             k = min(b - a, len(z))
@@ -323,7 +350,7 @@ class Engine:
                 self.emit({"type": "ack", "id": rid, **(answer if isinstance(answer, dict) else {})})
         return True
 
-    def cmd_config(self, ffmpeg=None, ffprobe=None, device=None, bitperfect=None, volume=None, null=None):
+    def cmd_config(self, ffmpeg=None, ffprobe=None, device=None, bitperfect=None, volume=None, null=None, dop=None):
         if ffmpeg is not None:
             tools.set_tool_path("ffmpeg", ffmpeg or None)
         if ffprobe is not None:
@@ -338,6 +365,11 @@ class Engine:
         if bitperfect is not None and bool(bitperfect) != self.bitperfect:
             self.bitperfect, changed = bool(bitperfect), True
             self._set_volume(self.volume)
+        if dop is not None and bool(dop) != self.dop:
+            self.dop = bool(dop)
+            changed = changed or (self.bitperfect and self.current is not None and self.current.info.dsd)
+        if changed:
+            self._no_dop.clear()
         if changed and self.current is not None and self.state in ("playing", "paused", "loading"):
             pos = self._position()
             self._start(self.current.track, pos, paused=self.paused, reopen=True, announce=False)
@@ -441,7 +473,7 @@ class Engine:
             if not os.path.exists(track.path):
                 raise CantPlay(f"{Path(track.path).name} isn't there any more. It may have been moved, renamed or "
                                "deleted.")
-            info = probe_source(track.path, want_md5=self.bitperfect and start == 0)
+            info, dsd_src = self._probe(track, want_md5=self.bitperfect and start == 0)
             why = unplayable(info)
             if why:
                 raise CantPlay(why + ".")
@@ -449,32 +481,31 @@ class Engine:
             if self.device_id and not found:
                 self.emit({"type": "warning", "message": f"The output you picked isn't connected, so Tonearm is "
                                                          f"playing on {device.name}."})
+            info, notes = self._plan(info, dsd_src, device)
             fmt_ok = False
             if self.out is not None and not reopen and self.out.device.id == device.id:
-                ch, filters, _ = channel_plan(info, device.channels, self.bitperfect)
-                f = self.out.fmt
-                fmt_ok = (f.rate == (info.rate or 44100) and f.channels == ch
-                          and f.dtype in candidates(info, self.bitperfect))
+                filters = self._fits(self.out.fmt, info, device)
+                fmt_ok = filters is not None
                 if fmt_ok:
                     self.filters = filters
             if not fmt_ok:
                 self._close_output(drain=drain)
-                opened, self.filters = open_stream(device, info, self._callback, bitperfect=self.bitperfect,
-                                                   null_options=self.null_options)
+                opened, self.filters, info = self._open(device, info, notes)
+                self.stamper = dsd.DopStamper(opened.fmt.channels, opened.fmt.dtype) if opened.fmt.dop else None
                 self.out = opened
                 self.ring = Ring(opened.fmt)
             gen = self.ring.reset()
-        except (CantPlay, PlaybackUnavailable, tools.ToolError, tools.ToolNotFound, OSError) as e:
+        except (CantPlay, PlaybackUnavailable, tools.ToolError, tools.ToolNotFound, OSError, ValueError) as e:
             self._close_output()
             self.current = None
             self.paused = False
             self.held = 0.0
             self._state("stopped", track=track.uid, position=0.0, duration=track.duration)
             self.emit({"type": "error", "track": track.uid, "message": _plain(e),
-                       "kind": "cantplay" if isinstance(e, CantPlay) else "unavailable"
+                       "kind": "cantplay" if isinstance(e, (CantPlay, ValueError)) else "unavailable"
                        if isinstance(e, PlaybackUnavailable) else "decode"})
             return
-        src = Source(track, info, start)
+        src = Source(track, info, start, dsd_src)
         src.md5 = self._checksum_for(src)
         self.current = src
         self.paused = paused
@@ -490,6 +521,96 @@ class Engine:
         if announce:
             self._emit_track(src)
         self._state("paused" if paused else "playing")
+
+    # ------------------------------------------------------------------ what a track holds and how it goes out
+
+    def _disc(self, path: str) -> sacd.Disc:
+        st = os.stat(path)
+        hit = self._discs.get(path)
+        if hit is not None and hit[:2] == (st.st_size, st.st_mtime_ns):
+            return hit[2]
+        disc = sacd.read_disc(path)
+        self._discs[path] = (st.st_size, st.st_mtime_ns, disc)
+        return disc
+
+    def _probe(self, track: Track, want_md5: bool) -> tuple[SourceInfo, dsd.DsdSource | None]:
+        """What the track holds, and for DSD where its bits can be read (None when only FFmpeg can)."""
+        path = track.path
+        if track.sacd_track or Path(path).suffix.lower() == ".iso":
+            try:
+                src = dsd.sacd_source(path, track.sacd_track or 1, track.sacd_area, self._disc(path))
+            except sacd.NotSacd as e:
+                raise CantPlay(str(e))
+            info = SourceInfo(codec="dst" if src.dst else "dsd_msbf", rate=src.rate // 8, channels=src.channels,
+                              duration=src.duration, name="SACD", dsd_rate=src.rate, dst=src.dst)
+            return info, src
+        info = probe_source(path, want_md5=want_md5)
+        src = None
+        if info.dsd and not info.dst:
+            try:
+                src = dsd.open_source(path)
+                if src.dst:
+                    info.dst, src = True, None
+            except (OSError, ValueError):
+                src = None
+        return info, src
+
+    def _plan(self, info: SourceInfo, src: dsd.DsdSource | None, device) -> tuple[SourceInfo, list[str]]:
+        """How a DSD source goes out (as DoP, or converted to PCM at which rates), with notes on why when DoP was
+        asked for and isn't possible. Other sources are left as they are."""
+        if not info.dsd:
+            return info, []
+        notes = []
+        if self.bitperfect and self.dop:
+            rate = dsd.dop_rate(info.dsd_rate)
+            if info.dst:
+                notes.append("This recording is DST-compressed, which only decodes to PCM, so it can't go out as DoP")
+            elif src is None:
+                notes.append("Tonearm can't read the DSD bits of this file itself, so it can't go out as DoP")
+            elif (device.id, rate) in self._no_dop:
+                notes.append(self._no_dop[(device.id, rate)])
+            else:
+                return replace(info, rate=rate, dop=True, alt_rates=()), notes
+        alt = tuple(r for r in dsd.PCM_FALLBACK if r < dsd.PCM_RATE) if self.bitperfect else ()
+        return replace(info, rate=dsd.PCM_RATE, dop=False, alt_rates=alt), notes
+
+    def _fits(self, fmt: StreamFormat, info: SourceInfo, device) -> list[str] | None:
+        """The FFmpeg filters for this source when it can follow in the open stream (no gap); None when it can't."""
+        try:
+            ch, filters, _ = channel_plan(info, device.channels, self.bitperfect)
+        except CantPlay:
+            return None
+        rates = info.rates if info.dsd and self.bitperfect else ((info.rate or 44100),)
+        if (fmt.rate in rates and fmt.channels == ch and fmt.dop == info.dop
+                and fmt.dtype in candidates(info, self.bitperfect)):
+            return filters
+        return None
+
+    def _open(self, device, info: SourceInfo, notes: list[str]) -> tuple[Opened, list[str], SourceInfo]:
+        """Open the output for this source: DSD tries DoP first when asked, then PCM at each rate that will do."""
+        attempts = [info]
+        if info.dop:
+            attempts.append(replace(info, rate=dsd.PCM_RATE, dop=False,
+                                    alt_rates=tuple(r for r in dsd.PCM_FALLBACK if r < dsd.PCM_RATE)))
+        first_error: CantPlay | None = None
+        for att in attempts:
+            rates = att.rates if att.dsd and self.bitperfect else (att.rate,)
+            for r in rates:
+                try:
+                    opened, filters = open_stream(device, replace(att, rate=r) if r != att.rate else att,
+                                                  self._callback, bitperfect=self.bitperfect,
+                                                  null_options=self.null_options)
+                except CantPlay as e:
+                    first_error = first_error or e
+                    if att.dop:
+                        why = (f"{device.name} didn't take DoP at {khz(att.rate)}, so the DSD is converted to PCM "
+                               f"({str(e).rstrip('.')})")
+                        self._no_dop[(device.id, att.rate)] = why
+                        notes = notes + [why]
+                    continue
+                opened.notes[0:0] = notes
+                return opened, filters, att
+        raise first_error or CantPlay("This recording can't be played on this device.")
 
     def _checksum_for(self, src: Source):
         """Keep a checksum of what reaches the sound card when it can be held against the FLAC's own."""
@@ -529,33 +650,45 @@ class Engine:
         if t is None:
             return None, []
         try:
-            info = probe_source(t.path, want_md5=self.bitperfect)
+            info, dsd_src = self._probe(t, want_md5=self.bitperfect)
             if unplayable(info):
                 return None, []
-            ch, filters, _ = channel_plan(info, device.channels, self.bitperfect)
+            info, _ = self._plan(info, dsd_src, device)
+            filters = self._fits(fmt, info, device)
         except Exception:
             return None, []                # let the main thread start it, and report what's wrong
-        if not (fmt.rate == (info.rate or 44100) and fmt.channels == ch and fmt.dtype in candidates(info, self.bitperfect)):
+        if filters is None:
             return None, []
         with self.lock:
             if self.next_track is not t or self.ring is None or self.ring.gen != gen:
                 return None, []
             self.next_track = None
-        src = Source(t, info, 0.0)
+        src = Source(t, info, 0.0, dsd_src)
         src.md5 = self._checksum_for(src)
         return src, filters
 
     def _decode(self, src: Source, ring: Ring, fmt: StreamFormat, filters: list[str], gen: int) -> None:
+        if fmt.dop:
+            self._decode_dop(src, ring, fmt, gen)
+            return
         codec, raw = fmt.ffmpeg
         cmd = [tools.find_tool("ffmpeg"), "-hide_banner", "-nostdin", "-v", "error"]
-        if src.start > 0:
-            cmd += ["-ss", f"{src.start:.6f}"]
-        cmd += ["-i", src.track.path, "-map", f"0:a:{src.info.audio_index}", "-vn", "-sn", "-dn", *filters,
-                "-c:a", codec, "-f", raw, "pipe:1"]
+        feed = None
+        index = src.info.audio_index
+        if src.dsd is not None and src.dsd.kind == "sacd":
+            args, feed = dsd.ffmpeg_input(src.dsd, src.start)       # FFmpeg can't open disc images: pipe the frames
+            index = 0
+            cmd += args
+        else:
+            if src.start > 0:
+                cmd += ["-ss", f"{src.start:.6f}"]
+            cmd += ["-i", src.track.path]
+        rate = ["-ar", str(fmt.rate)] if src.info.dsd else []         # DSD decodes at an eighth of its rate
+        cmd += ["-map", f"0:a:{index}", "-vn", "-sn", "-dn", *filters, *rate, "-c:a", codec, "-f", raw, "pipe:1"]
         err: collections.deque = collections.deque(maxlen=40)
         try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    creationflags=tools._NO_WINDOW)
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE if feed is not None else subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=tools._NO_WINDOW)
         except OSError as e:
             src.error = f"Can't start FFmpeg: {e}"
             self.errors.put({"type": "error", "track": src.uid, "message": src.error, "kind": "decode"})
@@ -563,6 +696,11 @@ class Engine:
         src.proc = proc
         t = threading.Thread(target=tools._reader, args=(proc.stderr, err), daemon=True)
         t.start()
+        writer = None
+        if feed is not None:
+            writer = threading.Thread(target=self._pipe_in, args=(proc, feed, src, ring, gen), daemon=True,
+                                      name="tonearm-dsd-reader")
+            writer.start()
         try:
             while True:
                 chunk = proc.stdout.read1(CHUNK)
@@ -576,15 +714,56 @@ class Engine:
                 _kill(proc)
             rc = proc.wait()
             t.join(timeout=2)
+            if writer is not None:
+                writer.join(timeout=2)
         if ring.gen != gen:
             return
-        if rc != 0:
-            msg = tools._summarize_ffmpeg_error(err).replace("FFmpeg failed: ", "")
+        if rc != 0 or src.error:
+            msg = src.error or tools._summarize_ffmpeg_error(err).replace("FFmpeg failed: ", "")
             name = Path(src.track.path).name
             src.error = (f"Can't play {name}: {msg}" if src.written == 0 else f"{name} stopped early: {msg}")
             self.errors.put({"type": "error" if src.written == 0 else "warning", "track": src.uid,
                              "message": src.error, "kind": "decode"})
         else:
+            src.complete = True
+
+    def _pipe_in(self, proc: subprocess.Popen, feed, src: Source, ring: Ring, gen: int) -> None:
+        """Write a disc image's frames into FFmpeg (a thread of its own, while _decode reads what comes out)."""
+        try:
+            for chunk in feed:
+                if ring.gen != gen:
+                    break
+                proc.stdin.write(chunk)
+        except (BrokenPipeError, ValueError):
+            pass                                   # FFmpeg stopped (a seek, stop, or an error it reports itself)
+        except (OSError, sacd.NotSacd) as e:
+            src.error = f"the disc image can't be read ({e})"
+            _kill(proc)
+        finally:
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+
+    def _decode_dop(self, src: Source, ring: Ring, fmt: StreamFormat, gen: int) -> None:
+        """DSD bits straight from the file into DoP samples: no FFmpeg, nothing changed."""
+        packer = dsd.DopPacker(src.dsd.channels, fmt.channels, fmt.dtype)
+        try:
+            for a in dsd.dsd_chunks(src.dsd, src.start):
+                data = packer.pack(a)
+                if data:
+                    if not ring.write(data, gen):
+                        return
+                    src.written += len(data)
+        except (OSError, ValueError, sacd.NotSacd) as e:
+            if ring.gen != gen:
+                return
+            name = Path(src.track.path).name
+            src.error = f"Can't play {name}: {e}" if src.written == 0 else f"{name} stopped early: {e}"
+            self.errors.put({"type": "error" if src.written == 0 else "warning", "track": src.uid,
+                             "message": src.error, "kind": "decode"})
+            return
+        if ring.gen == gen:
             src.complete = True
 
     def _stop_feeder(self) -> None:
