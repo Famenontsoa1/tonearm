@@ -40,6 +40,11 @@ def modules(skip: tuple[str, ...]) -> list[str]:
 
 common_excludes = ["tkinter", "pytest", "IPython"]
 
+# Python's UTF-8 mode for both programs. A packaged Python ignores PYTHONUTF8 and PYTHONIOENCODING, so without
+# this, on Windows, output sent to a pipe or a file uses the old code page (cp1252): "✓" and many file names come
+# out as "?", and text read from FFmpeg is decoded wrongly.
+utf8_mode = [("X utf8", None, "OPTION")]
+
 app_analysis = Analysis(
     [str(HERE / "launch_desktop.py")],
     binaries=tools,
@@ -58,6 +63,7 @@ cli_analysis = Analysis(
 app_exe = EXE(
     PYZ(app_analysis.pure),
     app_analysis.scripts,
+    utf8_mode,
     exclude_binaries=True,
     name="Tonearm",
     console=False,
@@ -68,6 +74,7 @@ app_exe = EXE(
 cli_exe = EXE(
     PYZ(cli_analysis.pure),
     cli_analysis.scripts,
+    utf8_mode,
     exclude_binaries=True,
     name="tonearm-cli",
     console=True,
@@ -116,6 +123,9 @@ if MAC:
             "CFBundleVersion": VERSION,
             "LSApplicationCategoryType": "public.app-category.music",
             "NSHighResolutionCapable": True,
+            # PyInstaller copies `console` from the last program in the folder (tonearm-cli) and would mark the app
+            # background-only: it would run with no Dock icon and never come to the front.
+            "LSBackgroundOnly": False,
             "LSMinimumSystemVersion": oldest_macos(app_analysis.binaries + cli_analysis.binaries),
             "NSHumanReadableCopyright": "Tonearm contributors. GPL-3.0-or-later.",
         },

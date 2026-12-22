@@ -337,3 +337,76 @@ def test_command_line_runs_the_audio_engine_when_asked(monkeypatch):
 
     monkeypatch.setattr(engine, "main", lambda: 7)
     assert main([AUDIO_SERVICE_FLAG]) == 7
+
+
+def _mouse(view, kind, pos, button, buttons):
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication
+    vp = view.viewport()
+    QApplication.sendEvent(vp, QMouseEvent(kind, QPointF(pos), QPointF(vp.mapToGlobal(pos)), button, buttons,
+                                           Qt.NoModifier))
+    QApplication.processEvents()
+
+
+def test_album_grid_click_that_moves_a_little_opens_and_never_selects(qapp):
+    from PySide6.QtCore import QEvent, QPoint, Qt
+    from PySide6.QtWidgets import QAbstractItemView
+    from tonearm.desktop.albums import CoverCache
+    from tonearm.desktop.pages import AlbumGrid
+    from tonearm.library import Album
+    grid = AlbumGrid(CoverCache())
+    grid.resize(900, 600)
+    grid.set_albums([Album(key=(i,), title=f"A{i}", artist="X", kind="audio") for i in range(8)])
+    grid.show()
+    qapp.processEvents()
+    opened = []
+    grid.open_album.connect(lambda a: opened.append(a.title))
+    c0 = grid.visualRect(grid.model_.index(0)).center()
+    c1 = grid.visualRect(grid.model_.index(1)).center()
+    L, none = Qt.LeftButton, Qt.NoButton
+    # a click where the pointer slips a few pixels (a trackpad) opens the album, selects nothing,
+    # and leaves no box selection behind to follow the pointer afterwards
+    _mouse(grid, QEvent.MouseButtonPress, c0, L, L)
+    _mouse(grid, QEvent.MouseMove, c0 + QPoint(4, 3), none, L)
+    _mouse(grid, QEvent.MouseButtonRelease, c0 + QPoint(4, 3), L, none)
+    assert opened == ["A0"]
+    assert grid.state() == QAbstractItemView.NoState
+    _mouse(grid, QEvent.MouseMove, c1, none, none)
+    assert grid.selected_albums() == [] and grid.state() == QAbstractItemView.NoState
+    # dragging from a card neither selects nor opens
+    _mouse(grid, QEvent.MouseButtonPress, c0, L, L)
+    _mouse(grid, QEvent.MouseMove, c1, none, L)
+    _mouse(grid, QEvent.MouseButtonRelease, c1, L, none)
+    assert grid.selected_albums() == [] and opened == ["A0"]
+    # a box drawn from empty space still selects, from where it started
+    corner = QPoint(grid.viewport().width() - 3, 3)
+    _mouse(grid, QEvent.MouseButtonPress, corner, L, L)
+    _mouse(grid, QEvent.MouseMove, c1, none, L)
+    _mouse(grid, QEvent.MouseButtonRelease, c1, L, none)
+    assert "A0" not in [a.title for a in grid.selected_albums()]
+    assert "A1" in [a.title for a in grid.selected_albums()]
+    grid.close()
+
+
+def test_sidebar_shows_only_the_recent_albums_that_fit(qapp):
+    from tonearm.desktop.albums import CoverCache
+    from tonearm.desktop.sidebar import Sidebar
+    from tonearm.library import Album
+    bar = Sidebar(CoverCache())
+    bar.set_recent([Album(key=(i,), title=f"A{i}", artist="X", kind="audio") for i in range(3)])
+
+    def shown(height):
+        bar.resize(236, height)
+        bar.show()
+        for _ in range(5):
+            qapp.processEvents()
+        bar._fit_recent()
+        return bar.recent_head.isVisible(), sum(w.isVisible() for w in bar._recent_widgets)
+
+    seen = [shown(h) for h in range(600, 1001, 10)]
+    assert seen[0] == (False, 0) and seen[-1] == (True, 3)
+    assert all(head == (n > 0) for head, n in seen)        # never a heading with nothing under it
+    counts = [n for _, n in seen]
+    assert counts == sorted(counts) and {1, 2} <= set(counts)
+    bar.close()

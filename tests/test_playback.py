@@ -520,3 +520,45 @@ def test_desktop_plays_an_sacd_disc_track_by_track(desktop, tmp_path):
     dop.trigger()
     assert w.settings.play_dop is True and pb.player.config["dop"] is True
     pb.clear()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the Mac's media keys")
+def test_mac_media_keys_drive_the_player_and_fill_now_playing(desktop, media, copy, tmp_path):
+    from ctypes import c_char_p, c_long, c_ulong, c_void_p
+    from tonearm.desktop import mediakeys
+    w = desktop
+    assert w.media_keys.rt is None                 # offscreen: the Mac running the tests keeps its keys
+    for i in (1, 2):
+        path = copy(media["flac16"], f"0{i} T.flac", folder="Album")
+        from tonearm.tags import update_tags
+        update_tags(path, {"album": "Keys", "artist": "Tester", "title": f"Track {i}", "tracknumber": str(i)})
+    w.add_paths([str(tmp_path / "Album")])
+    w.until(lambda: len(w.model.items) == 2 and all(i.loaded for i in w.model.items) and w.albums)
+    pb = w.playback
+    keys = mediakeys.MediaKeys(pb, enabled=True)
+    try:
+        rt = keys.rt
+        assert rt is not None
+        press = lambda command: rt.send(c_long, rt.target, command + ":", None, argtypes=(c_void_p,))  # noqa: E731
+        assert press("toggle") == 110                # nothing queued: macOS hears there's nothing to play
+        pb.play(sorted(w.model.items, key=lambda i: i.path.name))
+        w.until(lambda: pb.state == "playing")
+        center = rt.send(c_void_p, rt.cls("MPNowPlayingInfoCenter"), "defaultCenter")
+        info = rt.send(c_void_p, center, "nowPlayingInfo")
+        title = rt.send(c_void_p, info, "objectForKey:", rt.const("MPMediaItemPropertyTitle"), argtypes=(c_void_p,))
+        assert rt.send(c_char_p, title, "UTF8String") == b"Track 1"
+        assert rt.send(c_ulong, center, "playbackState") == 1
+        # the commands macOS sends for F8, F9 and F7, through the Objective-C methods it calls
+        assert press("toggle") == 0
+        w.until(lambda: pb.state == "paused")
+        assert rt.send(c_ulong, center, "playbackState") == 2
+        press("play")
+        w.until(lambda: pb.state == "playing")
+        press("next")
+        w.until(lambda: pb.current.title == "Track 2")
+        press("previous")
+        w.until(lambda: pb.current.title == "Track 1")
+        press("pause")
+        w.until(lambda: pb.state == "paused")
+    finally:
+        keys.close()

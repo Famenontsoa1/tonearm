@@ -25,6 +25,7 @@ from . import theme
 from .albums import Album, CoverCache, group_albums, suggestions
 from .brand import app_icon
 from .inspector import Inspector
+from .mediakeys import MediaKeys
 from .jobbar import JobBar
 from .model import FileItem, FileModel, auth_to_dict, integrity_to_dict, needs_attention, status_from_checks
 from .pages import AlbumPage, FilesPage, LibraryPage
@@ -89,6 +90,7 @@ class MainWindow(QMainWindow):
         self.spectrograms = Spectrograms(self)
         self.log_window = LogWindow(self)
         self.playback = PlayerController(self)
+        self.media_keys = MediaKeys(self.playback, self)     # the Mac's play/pause, next and previous keys
 
         root = QWidget()
         root.setObjectName("root")
@@ -1388,6 +1390,7 @@ class MainWindow(QMainWindow):
                 self._thread.wait(5000)
         self.settings.window_geometry = bytes(self.saveGeometry().toBase64()).decode()
         self.settings.save()
+        self.media_keys.close()
         self.playback.shutdown()
         self.model.shutdown()
         self.covers.shutdown()
