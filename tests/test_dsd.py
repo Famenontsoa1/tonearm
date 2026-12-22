@@ -140,10 +140,10 @@ def test_sacd_disc_text_areas_and_tracks(tmp_path, payload):
         sacd.read_disc(not_sacd)
 
 
-def test_nut_stream_carries_dst_frames(tmp_path, payload):
-    """FFmpeg's DST decoder, fed through the NUT pipe, gives the same PCM as the plain DSD (DST frames stored
-    uncompressed hold the same bits)."""
-    iso = write_sacd_iso(tmp_path / "dst.iso", SECONDS, dst=True, payload=payload)
+@pytest.mark.parametrize("dst", [True, "compressed"])
+def test_nut_stream_carries_dst_frames(tmp_path, payload, dst):
+    """FFmpeg's DST decoder, fed through the NUT pipe, gives the same PCM as the plain DSD the frames hold."""
+    iso = write_sacd_iso(tmp_path / "dst.iso", SECONDS, dst=dst, payload=payload)
     src = dsd.open_source(iso, track_number=2)
     args, feed = dsd.ffmpeg_input(src, 0.0)
     assert args[:4] == ["-f", "nut", "-c:a", "dst"]
@@ -155,14 +155,29 @@ def test_nut_stream_carries_dst_frames(tmp_path, payload):
 # --------------------------------------------------------------------------- converted to PCM
 
 
-@pytest.mark.parametrize("dst", [False, True])
+def test_compressed_surround_dst(tmp_path):
+    raw = dsd_bytes(0.1, channels=6)
+    raw = raw[:len(raw) // (4704 * 6) * 4704 * 6]
+    iso = write_sacd_iso(tmp_path / "mch.iso", (len(raw) / (4704 * 6) / 75,), channels=6, multichannel=True,
+                         dst="compressed", payload=raw)
+    src = dsd.open_source(iso, track_number=1)
+    frames = [f for _, f in sacd.FrameReader(iso, src.area).track_frames(src.track)]
+    assert src.dst and src.channels == 6 and max(map(len, frames)) < 4704 * 6 * 0.8       # they did get smaller
+    args, feed = dsd.ffmpeg_input(src)
+    out = subprocess.run([FFMPEG, "-hide_banner", "-v", "error", *args, "-ar", "176400", "-c:a", "pcm_f32le", "-f",
+                          "f32le", "-"], input=b"".join(feed), capture_output=True, check=True).stdout
+    assert out == to_pcm(raw, channels=6)
+
+
+@pytest.mark.parametrize("dst", [False, True, "compressed"])
 def test_sacd_converted_to_pcm_gapless(tmp_path, payload, null_output, whole_files, dst):
     iso = write_sacd_iso(tmp_path / "disc.iso", SECONDS, dst=dst, payload=payload)
     run = Run(tmp_path)
     run.play(*sacd_tracks(iso))
     run.wait()
     assert not run.of("error")
-    assert played(run.captured(), to_pcm(track_bytes(payload, 0, 0.6)), to_pcm(track_bytes(payload, 0.6, 0.4)))
+    # Exactly what converting the disc in one piece gives: no click where one track runs into the next.
+    assert played(run.captured(), to_pcm(track_bytes(payload, 0, 1.0)))
     out = run.of("output")
     assert len(out) == 1                                       # the second track follows in the same stream
     o = out[0]
@@ -178,12 +193,39 @@ def test_sacd_seeking(tmp_path, payload, null_output, whole_files):
     run = Run(tmp_path, bitperfect=False)
     run.play(sacd_tracks(iso)[1], start=0.2)
     run.wait()
-    want = to_pcm(track_bytes(payload, 0.8, 0.2))
-    got = np.frombuffer(run.captured(), dtype=np.float32)
-    want = np.frombuffer(want, dtype=np.float32)
-    i = int(np.argmax(np.abs(got) > 0))
-    assert np.allclose(got[i:i + len(want)], want * np.float32(1.0), atol=1e-7)
+    whole = to_pcm(track_bytes(payload, 0, 1.0))
+    assert played(run.captured(), whole[int(0.8 * 176400) * 8:])       # the last 0.2 s, as in the whole disc
     assert run.of("track")[0]["position"] == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize("kind", ["dsf", "dff"])
+@pytest.mark.parametrize("cut", [40 * 4704, 40 * 4704 + 1000])      # also when a file doesn't end on 1/75 s
+def test_dsd_files_run_into_each_other(tmp_path, payload, null_output, whole_files, kind, cut):
+    """An album ripped to one DSF or DFF file per track, where the music carries on across the tracks."""
+    write = write_dsf_payload if kind == "dsf" else write_dff
+    raw = payload[:60 * 9408]
+    one, two = write(tmp_path / f"1.{kind}", raw[:cut * 2]), write(tmp_path / f"2.{kind}", raw[cut * 2:])
+    run = Run(tmp_path)
+    run.play(Track("a", str(one)), Track("b", str(two)))
+    run.wait()
+    assert not run.of("error") and len(run.of("output")) == 1
+    assert [e["track"] for e in run.of("track")] == ["a", "b"]
+    assert played(run.captured(), to_pcm(raw))
+
+
+def test_dsd_files_that_dont_match_are_left_alone(tmp_path, payload):
+    """Only DSD of the same kind goes into a neighbour's conversion, and an unreadable neighbour doesn't matter."""
+    raw = payload[:20 * 9408]
+    a, b = dsd.open_source(write_dff(tmp_path / "a.dff", raw)), dsd.open_source(write_dff(tmp_path / "b.dff", raw))
+    feed = dsd.PcmFeed(a, 0.0, before=b, after=lambda: b)
+    assert b"".join(feed.chunks) == raw[-9408:] + raw + raw[:9408] and feed.span(176400) == (2352, 20 * 2352)
+    b.rate *= 2
+    feed = dsd.PcmFeed(a, 0.0, before=b, after=lambda: b)
+    assert b"".join(feed.chunks) == raw and feed.span(88200) == (0, 20 * 1176)
+    b.rate = a.rate
+    Path(b.path).unlink()
+    feed = dsd.PcmFeed(a, 0.0, before=b, after=lambda: b)
+    assert b"".join(feed.chunks) == raw and feed.lead == 0
 
 
 def test_dsf_and_dff_play_converted(tmp_path, payload, null_output, whole_files):
@@ -262,7 +304,8 @@ def test_a_device_that_refuses_dop_gets_pcm(tmp_path, payload, null_output, whol
     def picky(device, info, *a, **k):
         tried.append((info.dop, info.rate))
         if info.dop or info.rate > 88200:
-            raise CantPlay(f"{device.name} can't play {outputs.khz(info.rate)}")
+            raise CantPlay(f"{device.name} can't play {outputs.khz(info.rate)}, so this file can't be played "
+                           "bit-perfect on it. Turn off bit-perfect mode to hear it converted.")
         return real(device, info, *a, **k)
 
     monkeypatch.setattr(engine, "open_stream", picky)
@@ -273,9 +316,8 @@ def test_a_device_that_refuses_dop_gets_pcm(tmp_path, payload, null_output, whol
     assert tried == [(True, 176400), (False, 176400), (False, 88200)]      # once: the second track follows on
     out = run.of("output")
     assert len(out) == 1 and out[0]["title"] == "DSD to PCM 88.2 kHz" and out[0]["level"] == "warn"
-    assert any("didn't take DoP" in n for n in out[0]["notes"])
-    assert played(run.captured(), to_pcm(track_bytes(payload, 0, 0.6), 88200),
-                  to_pcm(track_bytes(payload, 0.6, 0.4), 88200))
+    assert any(n.endswith("converted to PCM (Test output can't play 176.4 kHz)") for n in out[0]["notes"])
+    assert played(run.captured(), to_pcm(track_bytes(payload, 0, 1.0), 88200))
 
 
 def test_dop_packing_and_markers():

@@ -72,7 +72,9 @@ Rule: nothing in the engine imports Qt or a web framework.
 - **DSD** (DSF, DFF, SACD disc images; `playback/dsd.py`, `sacd.py`): converted to PCM by FFmpeg at
   176.4 kHz (88.2 or 44.1 kHz when a device in bit-perfect mode can't take it), the level as FFmpeg
   gives it. FFmpeg can't open SACD images, so `sacd.py` reads their frames and the engine pipes them
-  in: plain DSD as raw bytes, DST frames wrapped in a minimal NUT stream. With DoP turned on
+  in: plain DSD as raw bytes, DST frames wrapped in a minimal NUT stream. Each track is converted
+  with the 1/75 s before and after it (`PcmFeed`), then trimmed, so music that carries on across a
+  track change doesn't click. With DoP turned on
   (`Settings.play_dop`, off by default) and bit-perfect mode, plain DSD goes out untouched as DoP:
   Tonearm reads the bits itself, packs 16 per 24-bit sample, and the sound card's callback writes
   the alternating 0x05/0xFA markers and plays DoP silence (0x69), never zeros. DST discs only
