@@ -101,13 +101,62 @@ def dsd_bytes(seconds: float, channels: int = 2) -> bytes:
     return np.stack(out, axis=1).tobytes()
 
 
-def write_sacd_iso(path: Path, tracks=(0.5, 0.5), *, dst: bool = False, channels: int = 2,
+def dst_frame(raw: bytes, channels: int = 2, order: int = 32) -> bytes:
+    """One DST-compressed frame holding `raw` (plain DSD, interleaved, most significant bit first), made the way discs
+    are: each bit predicted from the ones before it, and an arithmetic coder storing how often the guess was wrong.
+    One filter and one probability table for all channels."""
+    import numpy as np
+    bits = np.unpackbits(np.frombuffer(raw, dtype=np.uint8).reshape(-1, channels), axis=0)
+    n = len(bits)
+    before = np.tile([1, 0], order // 2)                       # the decoder starts from alternating bits
+    x = np.concatenate([np.repeat(before[:, None], channels, axis=1), bits]).astype(np.float64) * 2 - 1
+    # The filter: least squares over the frame, as 9-bit whole numbers.
+    r = [sum(float(np.dot(x[k:, c], x[:len(x) - k, c])) for c in range(channels)) for k in range(order + 1)]
+    m = np.array([[r[abs(i - j)] for j in range(order)] for i in range(order)]) + np.eye(order) * r[0] * 1e-3
+    coef = np.linalg.solve(m, np.array(r[1:]))
+    coef = np.round(coef * 250 / np.abs(coef).max()).astype(int)
+    predict = np.stack([np.convolve(x[:, c], coef)[order - 1:order - 1 + n] for c in range(channels)], axis=1)
+    predict = np.round(predict).astype(int)
+    right = (predict >= 0) == (bits == 1)
+    level = np.minimum(np.abs(predict) >> 3, 63)               # the surer the guess, the fewer bits it costs
+    table = []
+    for k in range(64):
+        hit = right[level == k]
+        table.append(int(np.clip(round(256 * (1 - hit.mean())), 1, 128)) if len(hit) else 128)
+    head = "1" + "111" + "1" + "1" + "0" * channels            # compressed; one segment; one map for everything
+    head += f"{order - 1:07b}" + "0" + "".join(f"{c & 511:09b}" for c in coef.tolist())
+    head += f"{63:06b}" + "0" + "".join(f"{p - 1:07b}" for p in table) + "0"
+    first = int(f"{int(coef[0]) & 127:07b}"[::-1], 2) + 1      # the probability of the bit that opens the coded data
+    odds = [first, *np.array(table)[level].ravel().tolist()]
+    low, a, count, value, total = 0, 4095, 0, 0, 0
+    for ok, p in zip([True, *right.ravel().tolist()], odds):
+        q = ((a >> 8) | ((a >> 7) & 1)) * p
+        if ok:
+            a -= q
+        else:
+            low += a - q
+            a = q
+        if a < 2048:
+            shift = 12 - a.bit_length()
+            a <<= shift
+            low <<= shift
+            count += shift
+            if count > 512:
+                value = (value << count) + (low >> 12)
+                low, total, count = low & 4095, total + count, 0
+    value, total = (value << (count + 12)) + low, total + count + 12
+    out = head + f"{value:0{total}b}"
+    out += "0" * (-len(out) % 8)
+    return int(out, 2).to_bytes(len(out) // 8, "big")
+
+
+def write_sacd_iso(path: Path, tracks=(0.5, 0.5), *, dst: bool | str = False, channels: int = 2,
                    multichannel: bool = False, title: str = "Test Disc", artist: str = "Test Ensemble",
                    payload: bytes | None = None) -> Path:
     """A small SACD disc image: master TOC and text, one area (stereo, or multichannel when asked), track times,
-    text and ISRCs, and audio sectors. Plain DSD frames, or DST frames stored uncompressed (a 0x00 byte, then the
-    plain DSD), which FFmpeg's DST decoder reads like real ones. Returns the path; the audio is `payload`, or
-    dsd_bytes() for the total length."""
+    text and ISRCs, and audio sectors. Plain DSD frames, or with `dst`, DST frames: stored uncompressed (a 0x00 byte,
+    then the plain DSD, which a DST decoder reads too), or really compressed when it's "compressed" (dst_frame).
+    Returns the path; the audio is `payload`, or dsd_bytes() for the total length."""
     import struct
     S = 2048
     frame_bytes = 4704 * channels
@@ -118,7 +167,7 @@ def write_sacd_iso(path: Path, tracks=(0.5, 0.5), *, dst: bool = False, channels
     frames = []
     for k in range(total):
         raw = data[k * frame_bytes:(k + 1) * frame_bytes]
-        frames.append(b"\x00" + raw if dst else raw)
+        frames.append(dst_frame(raw, channels) if dst == "compressed" else b"\x00" + raw if dst else raw)
 
     def tc(k):
         return bytes((k // 4500, k // 75 % 60, k % 75))

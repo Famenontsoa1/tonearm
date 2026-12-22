@@ -10,9 +10,10 @@ Inside, FFmpeg decodes each file into a ring buffer (one feeder thread), PortAud
 sound card, and the main thread answers commands and reports positions. When the next file has the same format, the
 feeder carries straight on into it, so albums play without gaps.
 
-DSD takes one of two roads (see dsd.py): converted to PCM by FFmpeg (SACD images can't be opened by FFmpeg, so their
-frames are piped into it), or, as DoP, read by Tonearm itself and packed into PCM samples with no FFmpeg at all. With
-DoP the sound card's thread writes the DoP markers as the samples go out, and plays DoP silence, never zeros.
+DSD takes one of two roads (see dsd.py): converted to PCM by FFmpeg (Tonearm reads the DSD and pipes it in, with the
+moment before and after each track so nothing clicks where one runs into the next), or, as DoP, packed into PCM samples
+with no FFmpeg at all. With DoP the sound card's thread writes the DoP markers as the samples go out, and plays DoP
+silence, never zeros.
 
 Commands (one JSON object per line, "cmd" says which):
   config {ffmpeg, ffprobe, device, bitperfect, volume, null, dop}  play {track, next, start, paused}
@@ -91,7 +92,7 @@ def unplayable(info: SourceInfo) -> str | None:
 class Source:
     def __init__(self, track: Track, info: SourceInfo, start: float, dsd_src: dsd.DsdSource | None = None):
         self.track, self.info, self.start = track, info, max(0.0, start)
-        self.dsd = dsd_src             # where the DSD bits come from (DoP, and SACD images for FFmpeg)
+        self.dsd = dsd_src             # where the DSD bits come from (sent as DoP, or piped into FFmpeg)
         self.proc: subprocess.Popen | None = None
         self.written = 0
         self.read = 0
@@ -603,8 +604,9 @@ class Engine:
                 except CantPlay as e:
                     first_error = first_error or e
                     if att.dop:
+                        reason = str(e).split(", so ")[0].rstrip(".")        # not "turn off bit-perfect mode": it plays
                         why = (f"{device.name} didn't take DoP at {khz(att.rate)}, so the DSD is converted to PCM "
-                               f"({str(e).rstrip('.')})")
+                               f"({reason})")
                         self._no_dop[(device.id, att.rate)] = why
                         notes = notes + [why]
                     continue
@@ -627,15 +629,16 @@ class Engine:
         device = self.out.device
 
         def run():
-            src = first
+            src, before = first, None
             filters = self.filters
             while src is not None:
                 if not ring.mark(src, gen):
                     return
                 self.feeding = src
-                self._decode(src, ring, fmt, filters, gen)
+                self._decode(src, ring, fmt, filters, gen, before)
                 if ring.gen != gen:
                     return
+                before = src if src.complete else None
                 src, filters = self._take_next(fmt, device, gen)
             ring.finish(gen)
 
@@ -667,7 +670,20 @@ class Engine:
         src.md5 = self._checksum_for(src)
         return src, filters
 
-    def _decode(self, src: Source, ring: Ring, fmt: StreamFormat, filters: list[str], gen: int) -> None:
+    def _next_dsd(self) -> dsd.DsdSource | None:
+        """The DSF or DFF file that follows, if one does (its first moment goes into the end of this one's
+        conversion)."""
+        with self.lock:
+            t = self.next_track
+        if t is None or t.sacd_track:
+            return None
+        try:
+            return dsd.open_source(t.path)
+        except Exception:
+            return None                    # its own turn reports what's wrong
+
+    def _decode(self, src: Source, ring: Ring, fmt: StreamFormat, filters: list[str], gen: int,
+                before: Source | None = None) -> None:
         if fmt.dop:
             self._decode_dop(src, ring, fmt, gen)
             return
@@ -675,10 +691,10 @@ class Engine:
         cmd = [tools.find_tool("ffmpeg"), "-hide_banner", "-nostdin", "-v", "error"]
         feed = None
         index = src.info.audio_index
-        if src.dsd is not None and src.dsd.kind == "sacd":
-            args, feed = dsd.ffmpeg_input(src.dsd, src.start)       # FFmpeg can't open disc images: pipe the frames
+        if src.dsd is not None and dsd.PcmFeed.handles(src.dsd):
+            feed = dsd.PcmFeed(src.dsd, src.start, before.dsd if before is not None else None, self._next_dsd)
             index = 0
-            cmd += args
+            cmd += feed.args
         else:
             if src.start > 0:
                 cmd += ["-ss", f"{src.start:.6f}"]
@@ -698,14 +714,24 @@ class Engine:
         t.start()
         writer = None
         if feed is not None:
-            writer = threading.Thread(target=self._pipe_in, args=(proc, feed, src, ring, gen), daemon=True,
+            writer = threading.Thread(target=self._pipe_in, args=(proc, feed.chunks, src, ring, gen), daemon=True,
                                       name="tonearm-dsd-reader")
             writer.start()
+        skip = left = None                       # bytes to drop, then to keep, when more than the track was fed
         try:
             while True:
                 chunk = proc.stdout.read1(CHUNK)
                 if not chunk:
                     break
+                if feed is not None:
+                    if left is None:
+                        skip, left = (n * fmt.frame_bytes for n in feed.span(fmt.rate))
+                    drop = min(skip, len(chunk))
+                    chunk = chunk[drop:drop + left]
+                    skip -= drop
+                    left -= len(chunk)
+                    if not chunk:
+                        continue
                 if not ring.write(chunk, gen):
                     return
                 src.written += len(chunk)
@@ -728,7 +754,7 @@ class Engine:
             src.complete = True
 
     def _pipe_in(self, proc: subprocess.Popen, feed, src: Source, ring: Ring, gen: int) -> None:
-        """Write a disc image's frames into FFmpeg (a thread of its own, while _decode reads what comes out)."""
+        """Write a disc image's or file's DSD into FFmpeg (a thread of its own, while _decode reads what comes out)."""
         try:
             for chunk in feed:
                 if ring.gen != gen:
@@ -737,7 +763,8 @@ class Engine:
         except (BrokenPipeError, ValueError):
             pass                                   # FFmpeg stopped (a seek, stop, or an error it reports itself)
         except (OSError, sacd.NotSacd) as e:
-            src.error = f"the disc image can't be read ({e})"
+            what = "disc image" if src.dsd.kind == "sacd" else "file"
+            src.error = f"the {what} can't be read ({e})"
             _kill(proc)
         finally:
             try:
