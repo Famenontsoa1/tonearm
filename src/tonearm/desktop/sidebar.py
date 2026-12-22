@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFontMetrics, QPainter, QPainterPath
 from PySide6.QtWidgets import (QAbstractButton, QButtonGroup, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu,
                                QScrollArea, QVBoxLayout, QWidget)
@@ -19,11 +19,13 @@ SHEET_TOOLS = {"convert", "tags"}          # these open a sheet instead of a pag
 
 
 class RecentAlbum(QAbstractButton):
+    HEIGHT = 42
+
     def __init__(self, album, covers, parent=None):
         super().__init__(parent)
         self.album, self.covers = album, covers
         self.setCursor(Qt.PointingHandCursor)
-        self.setFixedHeight(42)
+        self.setFixedHeight(self.HEIGHT)
         self.setAccessibleName(f"{album.title} by {album.artist}")
         self.setToolTip(f"{album.title}\n{album.artist}")
 
@@ -146,6 +148,7 @@ class Sidebar(QFrame):
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setWidget(nav)
         outer.addWidget(scroll, 1)
+        self.nav, self.scroll = nav, scroll
         self._recent_widgets: list[RecentAlbum] = []
         self.set_recent([])
 
@@ -194,7 +197,26 @@ class Sidebar(QFrame):
             w.clicked.connect(lambda _=False, a=a: self.open_album.emit(a))
             self.recent_box.addWidget(w)
             self._recent_widgets.append(w)
-        self.recent_head.setVisible(bool(albums))
+        self._fit_recent()
+        QTimer.singleShot(0, self._fit_recent)       # again once the layout has placed the new rows
+
+    def _fit_recent(self) -> None:
+        """Show only the recent albums that fit below the tools, and the heading only above at least one.
+
+        On a short window they would sit under the fold, where the Mac's hidden scroll bars give no hint of
+        them: the heading looked like it had nothing under it."""
+        last = self.buttons[TOOLS_NAV[-1][0]]
+        top = last.mapTo(self.nav, QPoint(0, last.height())).y() + 14      # 14: the spacing between sections
+        room = self.scroll.viewport().height() - top - self.recent_head.sizeHint().height()
+        row = RecentAlbum.HEIGHT + self.recent_box.spacing()
+        fits = max(0, min(len(self._recent_widgets), (room + self.recent_box.spacing()) // row))
+        for i, w in enumerate(self._recent_widgets):
+            w.setVisible(i < fits)
+        self.recent_head.setVisible(fits > 0)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        QTimer.singleShot(0, self._fit_recent)
 
     def refresh_brand(self) -> None:
         self.mark.setPixmap(brand.mark_pixmap(28))

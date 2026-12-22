@@ -55,7 +55,9 @@ python packaging/build.py                                     # --help for the o
 `python packaging/smoke_test.py dist/Tonearm.app` (or `dist/Tonearm`) runs the built programs the way a user
 would, without a sound card: the command line must pick the bundled FFmpeg, convert to ALAC with the MD5 check, to
 MP3, Opus, Vorbis and AAC, read tags back, play through the audio engine (Tonearm's test output), serve the web
-version with its UI, and the desktop app must start and keep running.
+version with its UI, and the desktop app must start and keep running. On macOS it also opens the app the way Finder
+does, and on Windows the way Explorer does, and waits for its window. Every part runs even when one fails; on GitHub
+the reasons are shown on the run's page.
 
 ## Oldest systems the builds run on
 
@@ -125,6 +127,7 @@ its source is. The GPL also asks for FFmpeg's source next to the binaries: the r
   recording a new hash. CI rebuilds it because the script changed.
 - **FFmpeg on Windows and Linux:** pick a newer `autobuild-…` release on FFmpeg-Builds, then update
   `FFMPEG_RELEASE`, `FFMPEG_COMMIT` and `FFMPEG` in `packaging/build.py` from its asset names and SHA-256
-  digests. Older autobuilds are deleted after a while, so a build that can't download its FFmpeg needs this.
+  digests. Take one from the last day of a month: FFmpeg-Builds keeps those for about two years, and deletes the
+  others after two weeks. A build that says it couldn't download FFmpeg needs this.
 - **fpcalc:** `FPCALC_RELEASE` and `FPCALC` in `packaging/build.py`.
 - **appimagetool:** the URL and SHA-256 in the workflow.

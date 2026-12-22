@@ -12,7 +12,10 @@ Two ways out (outputs.describe says which one is in use):
 
 SACD images: FFmpeg can't open them, so the frames come from tonearm.sacd and are piped in: plain DSD as raw bytes,
 DST frames wrapped in a minimal NUT stream (FFmpeg's own container, which keeps the frame boundaries DST needs).
-Nothing here imports Qt.
+
+Converting works on a stretch of DSD at a time (it's a filter), so a track converted on its own starts from silence and
+fades into it: a click wherever the music carries on across a track change. PcmFeed gives FFmpeg the moment before and
+after each track too, and says which part of the result is the track. Nothing here imports Qt.
 """
 
 from __future__ import annotations
@@ -20,7 +23,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterable, Iterator
 
 import numpy as np
 
@@ -66,6 +69,11 @@ class DsdSource:
     @property
     def dop_possible(self) -> bool:
         return not self.dst
+
+    @property
+    def size(self) -> int:
+        """Bytes per channel of a DSF or plain DFF file."""
+        return (self.samples + 7) // 8 if self.kind == "dsf" else self.data_size // self.channels
 
 
 def read_dsf(path: str | Path) -> DsdSource:
@@ -156,10 +164,8 @@ def dsd_chunks(src: DsdSource, start: float = 0.0) -> Iterator[np.ndarray]:
     first. Not for DST sources."""
     if src.dst:
         raise ValueError("DST-compressed DSD can't be read as plain DSD")
-    if src.kind == "dsf":
-        yield from _dsf_chunks(src, start)
-    elif src.kind == "dff":
-        yield from _dff_chunks(src, start)
+    if src.kind != "sacd":
+        yield from _file_chunks(src, int(start * src.rate) // 8)
     else:
         reader = sacd.FrameReader(src.path, src.area)
         ch = src.channels
@@ -168,10 +174,15 @@ def dsd_chunks(src: DsdSource, start: float = 0.0) -> Iterator[np.ndarray]:
             yield np.frombuffer(frame, dtype=np.uint8, count=n).reshape(-1, ch)
 
 
-def _dsf_chunks(src: DsdSource, start: float) -> Iterator[np.ndarray]:
+def _file_chunks(src: DsdSource, first: int) -> Iterator[np.ndarray]:
+    """A DSF or plain DFF file from byte `first` of each channel."""
+    first = max(0, min(src.size, first))
+    return _dsf_chunks(src, first) if src.kind == "dsf" else _dff_chunks(src, first)
+
+
+def _dsf_chunks(src: DsdSource, first: int) -> Iterator[np.ndarray]:
     ch, block = src.channels, src.block
-    total = (src.samples + 7) // 8                 # bytes per channel that hold audio (the last block is padded)
-    first = min(total, int(start * src.rate) // 8)
+    total = src.size                               # what holds audio (the last block is padded)
     group = block * ch
     g = first // block
     skip = first - g * block
@@ -195,9 +206,9 @@ def _dsf_chunks(src: DsdSource, start: float) -> Iterator[np.ndarray]:
                 yield np.ascontiguousarray(a)
 
 
-def _dff_chunks(src: DsdSource, start: float) -> Iterator[np.ndarray]:
+def _dff_chunks(src: DsdSource, first: int) -> Iterator[np.ndarray]:
     ch = src.channels
-    first = min(src.data_size // ch, int(start * src.rate) // 8) * ch
+    first *= ch
     left = src.data_size - first
     with open(src.path, "rb") as f:
         f.seek(src.data_at + first)
@@ -352,15 +363,12 @@ def nut_header(rate: int, channels: int, fourcc: bytes = b"DST ") -> bytes:
     return b"nut/multimedia container\0" + _packet(_MAIN, main) + _packet(_STREAM, stream)
 
 
-def nut_stream(src: DsdSource, start: float = 0.0) -> Iterator[bytes]:
-    """An SACD track's DST frames as a NUT stream FFmpeg's DST decoder can read from a pipe."""
-    header = nut_header(src.rate // 8, src.channels)
+def _nut(rate: int, channels: int, frames: Iterable[bytes]) -> Iterator[bytes]:
+    header = nut_header(rate // 8, channels)
     yield header
-    reader = sacd.FrameReader(src.path, src.area)
     pos = len(header)
     last_sync = None
-    pts = 0
-    for _, frame in reader.track_frames(src.track, start):
+    for pts, frame in enumerate(frames):
         out = b""
         if last_sync is None or pos - last_sync > _SYNC_EVERY:
             back = 0 if last_sync is None else (pos - last_sync) // 16
@@ -368,28 +376,110 @@ def nut_stream(src: DsdSource, start: float = 0.0) -> Iterator[bytes]:
             last_sync = pos
         out += b"\x00" + _v(pts + 128) + _v(len(frame)) + frame
         pos += len(out)
-        pts += 1
         yield out
 
 
+def nut_stream(src: DsdSource, start: float = 0.0) -> Iterator[bytes]:
+    """An SACD track's DST frames as a NUT stream FFmpeg's DST decoder can read from a pipe."""
+    return _nut(src.rate, src.channels, raw_stream(src, start))
+
+
 def raw_stream(src: DsdSource, start: float = 0.0) -> Iterator[bytes]:
-    """An SACD track's plain DSD frames as raw bytes (interleaved, most significant bit first)."""
+    """An SACD track's frames as they are on the disc (plain DSD: interleaved, most significant bit first)."""
     reader = sacd.FrameReader(src.path, src.area)
     for _, frame in reader.track_frames(src.track, start):
         yield frame
 
 
+def _pipe_args(src: DsdSource) -> list[str]:
+    if src.dst:
+        return ["-f", "nut", "-c:a", "dst", "-i", "pipe:0"]
+    return ["-f", "u8", "-ar", str(src.rate // 8), "-ac", str(src.channels), "-c:a", "dsd_msbf", "-i", "pipe:0"]
+
+
 def ffmpeg_input(src: DsdSource, start: float = 0.0) -> tuple[list[str], Iterator[bytes] | None]:
-    """FFmpeg's input arguments for this source, and what to pipe into it (None when FFmpeg reads the file)."""
+    """FFmpeg's input arguments for this source on its own, and what to pipe into it (None when FFmpeg reads the
+    file)."""
     if src.kind != "sacd":
         args = ["-ss", f"{start:.6f}"] if start > 0 else []
         return args + ["-i", src.path], None
-    if src.dst:
-        return ["-f", "nut", "-c:a", "dst", "-i", "pipe:0"], nut_stream(src, start)
-    return (["-f", "u8", "-ar", str(src.rate // 8), "-ac", str(src.channels), "-c:a", "dsd_msbf", "-i", "pipe:0"],
-            raw_stream(src, start))
+    return _pipe_args(src), nut_stream(src, start) if src.dst else raw_stream(src, start)
 
 
-__all__ = ["DopPacker", "DopStamper", "DsdSource", "PCM_RATE", "PCM_FALLBACK", "dop_rate", "dsd_chunks",
+class PcmFeed:
+    """A track for FFmpeg to convert to PCM, with 1/75 s of what comes before and after it, so tracks that run into
+    each other still do once converted. Pipe `chunks` into FFmpeg (started with `args`), then keep only the part of
+    its output that span() gives.
+
+    On a disc the neighbours are the frames around the track. For DSF and DFF files they are the file that just
+    played (`before`) and the one `after` returns when this one has been read (None when nothing follows)."""
+
+    def __init__(self, src: DsdSource, start: float = 0.0, before: DsdSource | None = None,
+                 after: Callable[[], DsdSource | None] | None = None):
+        self.src, self.args = src, _pipe_args(src)
+        self.lead = 0                      # bytes per channel ahead of the start: known once the first chunk is read
+        self._roll = src.rate // 8 // sacd.FPS
+        if src.kind == "sacd":
+            t = src.track
+            self._first = t.start + max(0, min(t.frames, int(round(start * sacd.FPS))))
+            self._end = t.start + t.frames
+            self.length = (self._end - self._first) * self._roll
+            self.chunks = self._disc()
+            if src.dst:
+                self.chunks = _nut(src.rate, src.channels, self.chunks)
+        else:
+            self._first = max(0, min(src.size, int(start * src.rate) // 8))
+            self.length = src.size - self._first
+            self.chunks = self._file(before, after)
+
+    @staticmethod
+    def handles(src: DsdSource) -> bool:
+        """Discs always (FFmpeg can't open them); plain mono and stereo files. FFmpeg reads the rest itself: it knows
+        a surround file's speakers, and DST files don't come as plain DSD."""
+        return src.kind == "sacd" or (not src.dst and src.channels <= 2)
+
+    def span(self, rate: int) -> tuple[int, int]:
+        """(samples to drop, samples to keep) of the PCM at `rate`. Ask after FFmpeg's first output."""
+        per_byte = 8 * rate / self.src.rate
+        return round(self.lead * per_byte), round(self.length * per_byte)
+
+    def _disc(self) -> Iterator[bytes]:
+        reader = sacd.FrameReader(self.src.path, self.src.area)
+        for t, frame in reader.frames(max(0, self._first - 1), self._end + 1):
+            if t < self._first:
+                self.lead += self._roll
+            yield frame
+
+    def _file(self, before: DsdSource | None, after) -> Iterator[bytes]:
+        src, first = self.src, self._first
+        if first:
+            self.lead = min(first, self._roll)
+        elif before is not None and self._joins(before):
+            lead = self._edge(before, before.size - self._roll)
+            self.lead = len(lead) // src.channels
+            if lead:
+                yield lead
+        got = 0
+        for a in _file_chunks(src, first - self.lead if first else 0):
+            got += len(a)
+            yield a.tobytes()
+        nxt = after() if after is not None else None
+        if nxt is not None and self._joins(nxt) and got == src.size - (first - self.lead if first else 0):
+            yield self._edge(nxt, 0)
+
+    def _joins(self, other: DsdSource) -> bool:
+        return (other.kind != "sacd" and not other.dst and other.rate == self.src.rate
+                and other.channels == self.src.channels)
+
+    def _edge(self, other: DsdSource, first: int) -> bytes:
+        """1/75 s of a neighbouring file. Nothing when it can't be read: that file's own turn reports why."""
+        try:
+            a = next(_file_chunks(other, first), None)
+        except (OSError, ValueError):
+            return b""
+        return a[:self._roll].tobytes() if a is not None else b""
+
+
+__all__ = ["DopPacker", "DopStamper", "DsdSource", "PcmFeed", "PCM_RATE", "PCM_FALLBACK", "dop_rate", "dsd_chunks",
            "dsd_name", "ffmpeg_input", "nut_header", "nut_stream", "open_source", "raw_stream", "read_dff",
            "read_dsf", "sacd_source"]

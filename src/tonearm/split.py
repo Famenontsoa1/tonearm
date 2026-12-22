@@ -19,7 +19,7 @@ from .convert import lossless_codec_args
 from .cue import CueSheet, embedded_cuesheet, load_cue, resolve_audio_file
 from .jobs import JobContext
 from .probe import MediaInfo, probe
-from .tools import find_tool, run_ffmpeg
+from .tools import _NO_WINDOW, find_tool, run_ffmpeg
 
 COVER_NAMES = ("cover", "folder", "front", "albumart", "album", "art")
 
@@ -298,7 +298,8 @@ def _hash_pcm(path: Path, audio_index: int, codec: str, h, ctx: JobContext) -> N
     import subprocess
     cmd = [find_tool("ffmpeg"), "-hide_banner", "-nostdin", "-v", "error", "-i", str(path),
            "-map", f"0:a:{audio_index}", "-c:a", codec, "-f", codec.replace("pcm_", ""), "-"]
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            creationflags=_NO_WINDOW)      # no console window popping up on Windows
     ctx.cancel.register(proc)
     try:
         assert proc.stdout is not None
