@@ -24,6 +24,7 @@ macOS signing and notarization happen only when these are set (otherwise the app
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import os
 import platform
@@ -32,6 +33,7 @@ import subprocess
 import sys
 import tarfile
 import tomllib
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -46,13 +48,14 @@ VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["
 
 # FFmpeg 9.1 for Windows and Linux: a dated build from https://github.com/FFmpeg-Builds/FFmpeg-Builds (GPL variant:
 # no non-free codecs). To update, pick a newer autobuild-… release and copy the asset names and SHA-256 digests.
-FFMPEG_RELEASE = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-07-13-42/"
-FFMPEG_COMMIT = "79619c55e3"        # the FFmpeg source these builds come from (release/9.1 branch)
+# Take one from the last day of a month: those are kept for about two years, the other days only for two weeks.
+FFMPEG_RELEASE = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/"
+FFMPEG_COMMIT = "b19b76de55"        # the FFmpeg source these builds come from (release/9.1 branch)
 FFMPEG = {
-    "windows-x86_64": ("ffmpeg-n9.1-12-g79619c55e3-win64-gpl-9.1.zip",
-                       "59012303ddd4821c18f2b45e39a1e09a370cdc272a5b126bae7e8f6838aa1e3c"),
-    "linux-x86_64": ("ffmpeg-n9.1-12-g79619c55e3-linux64-gpl-9.1.tar.xz",
-                     "1457804afa34a9fd0b68b1736ca6c76d0c36cb91748e3128e53d32adb2ed4a11"),
+    "windows-x86_64": ("ffmpeg-n9.1-7-gb19b76de55-win64-gpl-9.1.zip",
+                       "9eed0a1d7afe36f2ecb44c03104a545c62ef87cc017f7d862ea18bffe0204a14"),
+    "linux-x86_64": ("ffmpeg-n9.1-7-gb19b76de55-linux64-gpl-9.1.tar.xz",
+                     "1baa4ab43583a6c9882e7c7e61ed3bf16f8f09254c9a4265d616c30fe1fdf173"),
 }
 # fpcalc (AcoustID fingerprints) from https://github.com/acoustid/chromaprint/releases
 FPCALC_RELEASE = "https://github.com/acoustid/chromaprint/releases/download/v1.6.2/"
@@ -75,8 +78,19 @@ def say(text: str) -> None:
 
 
 def run(cmd: list, **kw) -> None:
-    print("    $ " + " ".join(str(c) for c in cmd), flush=True)
-    subprocess.run([str(c) for c in cmd], check=True, **kw)
+    """Run a build step, showing its output; if it fails, stop with the end of that output in the message."""
+    cmd = [str(c) for c in cmd]
+    print("    $ " + " ".join(cmd), flush=True)
+    env = {**kw.pop("env", os.environ), "PYTHONUTF8": "1"}
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                            errors="replace", env=env, **kw)
+    tail: collections.deque[str] = collections.deque(maxlen=40)
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+        tail.append(line)
+    if proc.wait() != 0:
+        name = " ".join(Path(c).name for c in cmd[:3])
+        raise SystemExit(f"{name} failed (exit code {proc.returncode}). The end of its output:\n{''.join(tail)}")
 
 
 def platform_key() -> str:
@@ -95,8 +109,12 @@ def download(base: str, name: str, sha256: str) -> Path:
     if not dest.is_file() or _sha256(dest) != sha256:
         say(f"Downloading {name}")
         tmp = dest.with_suffix(dest.suffix + ".part")
-        with urllib.request.urlopen(base + name, timeout=120) as r, open(tmp, "wb") as f:
-            shutil.copyfileobj(r, f, 1 << 20)
+        try:
+            with urllib.request.urlopen(base + name, timeout=120) as r, open(tmp, "wb") as f:
+                shutil.copyfileobj(r, f, 1 << 20)
+        except urllib.error.HTTPError as e:
+            raise SystemExit(f"Couldn't download {base + name}: {e}. If that release is gone, choose a newer one "
+                             "(packaging/README.md, Updating versions).") from None
         tmp.replace(dest)
     got = _sha256(dest)
     if got != sha256:
@@ -140,18 +158,20 @@ def extract(archive: Path, wanted: dict[str, Path]) -> None:
 # --------------------------------------------------------------------------- steps
 
 
-def build_web(required: bool) -> None:
+def build_web(required: bool) -> bool:
+    """Build the web UI; False when it was left out because npm isn't installed."""
     npm = shutil.which("npm")
     if not npm:
         if required:
             raise SystemExit("Building the web UI needs Node.js (npm). Install it, or pass --skip-web.")
         say("npm not found: the bundle's `tonearm-cli web` will show a placeholder page")
-        return
+        return False
     say("Building the web UI")
     web = ROOT / "web"
     if not (web / "node_modules").is_dir():
         run([npm, "ci"], cwd=web)
     run([npm, "run", "build:server"], cwd=web)
+    return True
 
 
 def prepare_tools(key: str) -> None:
@@ -322,15 +342,14 @@ def main() -> int:
 
     key = platform_key()
     say(f"Tonearm {VERSION} for {key}")
-    if not args.skip_web:
-        build_web(required=bool(os.environ.get("CI")))
+    has_web = not args.skip_web and build_web(required=bool(os.environ.get("CI")))
     if not (args.skip_tools and (TOOLS / "bin").is_dir()):
         prepare_tools(key)
     run_pyinstaller()
     built = DIST / ("Tonearm.app" if key.startswith("macos") else "Tonearm")
     if not args.no_test:
         say("Checking the result")
-        run([sys.executable, HERE / "smoke_test.py", built] + (["--no-web"] if args.skip_web else []))
+        run([sys.executable, HERE / "smoke_test.py", built] + ([] if has_web else ["--no-web"]))
     made = [built]
     if not args.no_package:
         package = {"macos": package_macos, "windows": package_windows, "linux": package_linux}[key.split("-")[0]]
@@ -341,5 +360,19 @@ def main() -> int:
     return 0
 
 
+def annotate(message: str) -> None:
+    """Put the reason of a failure on the GitHub Actions run page, readable without opening the log."""
+    text = message[-3500:].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+    sys.stdout.flush()
+    sys.stdout.buffer.write(f"::error title=Packaging failed::{text}\n".encode())
+    sys.stdout.flush()
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.stdout.reconfigure(errors="replace")       # a Windows console or log may not have every character
+    try:
+        sys.exit(main())
+    except SystemExit as e:
+        if isinstance(e.code, str) and os.environ.get("GITHUB_ACTIONS"):
+            annotate(e.code)
+        raise
